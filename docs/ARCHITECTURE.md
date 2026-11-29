@@ -40,12 +40,13 @@ samym callbacku, z dokładnością do próbki (blok jest dzielony w miejscach zd
 | Crate | Rola | Stan |
 |---|---|---|
 | `crates/engine` (`looper-engine`) | silnik czasu rzeczywistego, bez zależności od JACK | transport, metronom, perkusja, mapowanie MIDI |
-| `crates/app` (`looper`) | klient JACK, konfiguracja, konsola, później UI | działa |
+| `crates/app` (`looper`) | klient JACK, konfiguracja, GUI (egui) i konsola `--headless` | działa |
 | `midi-map`, `fx`, `analysis`, `model` | wydzielane, gdy urosną | planowane |
 
 ## Protokół
 
-- `Command` (→ silnik): `Play`, `Stop`, `SetBpm`, `SetMetronome`, `SetParam`, `TriggerPad`;
+- `Command` (→ silnik): `Play`, `Stop`, `SetBpm`, `SetMetronome`, `SetParam`, `TriggerPad`,
+  `Pedal` (wirtualny pedał z GUI - silnik traktuje go jak sprzętowy);
   później akcje ścieżek, `ReplaceLoop { at: NextLoopBoundary }`, podmiana kitu i mapy MIDI.
 - `Event` (silnik →): `Beat`, `Pad`, `Pedal { clock }`, `Param`, `Bpm`, `Playing`,
   `UnmappedMidi`; później stany ścieżek, `TempoDetected`, `LoopRecorded` (przekazanie bufora).
@@ -76,7 +77,8 @@ Efekty: najpierw proste wbudowane, potem hosting LV2 (m.in. x42-autotune na żyw
 2. ✅ Perkusja z LPD8: velocity, choke group hi-hatu, dokładność co do próbki. Odczyt pedału.
 3. Sekwencer: nagrywanie z padów do patternu, kwantyzacja, swing.
 4. Looper audio: wejścia, pierwsza pętla = tempo, overdub, auto-advance, kompensacja opóźnienia.
-5. UI live (egui), MIDI learn.
+5. UI live (egui) - ✅ wersja wstępna: wirtualne pady i pedał (dotyk, klawiatura), transport,
+   głośności, log MIDI. Do zrobienia: widok ścieżek loopera, MIDI learn.
 6. Zapis/odczyt projektu i scen.
 7. Efekty, potem LV2.
 8. Autotune, harmonie, warp „po fakcie”.

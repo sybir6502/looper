@@ -27,6 +27,22 @@ pub enum Param {
     MetronomeVolume,
 }
 
+impl Param {
+    pub const ALL: [Param; 3] = [
+        Param::MasterVolume,
+        Param::DrumVolume,
+        Param::MetronomeVolume,
+    ];
+
+    /// Knob position (0..=1) at startup.
+    pub fn default_value(self) -> f32 {
+        match self {
+            Param::MasterVolume | Param::DrumVolume => 0.9,
+            Param::MetronomeVolume => 0.6,
+        }
+    }
+}
+
 /// Requests from the control side to the engine.
 #[derive(Debug)]
 pub enum Command {
@@ -39,6 +55,11 @@ pub enum Command {
     TriggerPad {
         pad: usize,
         velocity: u8,
+    },
+    /// Virtual pedal (GUI, keyboard); behaves like the MIDI pedal.
+    Pedal {
+        button: usize,
+        pressed: bool,
     },
 }
 
@@ -147,9 +168,9 @@ impl Engine {
             metronome: Metronome::new(sr),
             drums: DrumMachine::new(Kit::synthesized(sr), sr),
             midi_map: cfg.midi_map,
-            master: Smoothed::new(knob_to_gain(0.9), sr),
-            drum_gain: Smoothed::new(knob_to_gain(0.9), sr),
-            metro_gain: Smoothed::new(knob_to_gain(0.6), sr),
+            master: Smoothed::new(knob_to_gain(Param::MasterVolume.default_value()), sr),
+            drum_gain: Smoothed::new(knob_to_gain(Param::DrumVolume.default_value()), sr),
+            metro_gain: Smoothed::new(knob_to_gain(Param::MetronomeVolume.default_value()), sr),
             clock: 0,
             commands: cmd_rx,
             events: ev_tx,
@@ -222,16 +243,21 @@ impl Engine {
             }
             Command::SetMetronome(on) => self.metronome.enabled = on,
             Command::SetParam(p, v) => self.set_param(p, v),
-            Command::TriggerPad { pad, velocity } => self.drums.trigger(pad, velocity),
+            Command::TriggerPad { pad, velocity } => self.trigger_pad(pad, velocity),
+            Command::Pedal { button, pressed } if button < midi::PEDAL_BUTTONS => {
+                self.emit(Event::Pedal {
+                    button,
+                    pressed,
+                    clock: self.clock,
+                })
+            }
+            Command::Pedal { .. } => {}
         }
     }
 
     fn handle_midi(&mut self, bytes: &[u8]) {
         match self.midi_map.map(MidiMessage::parse(bytes)) {
-            Action::Pad { pad, velocity } => {
-                self.drums.trigger(pad, velocity);
-                self.emit(Event::Pad { pad, velocity });
-            }
+            Action::Pad { pad, velocity } => self.trigger_pad(pad, velocity),
             Action::PedalDown(button) => self.emit(Event::Pedal {
                 button,
                 pressed: true,
@@ -253,6 +279,13 @@ impl Engine {
                     len: len as u8,
                 });
             }
+        }
+    }
+
+    fn trigger_pad(&mut self, pad: usize, velocity: u8) {
+        if pad < midi::PADS && velocity > 0 {
+            self.drums.trigger(pad, velocity);
+            self.emit(Event::Pad { pad, velocity });
         }
     }
 
@@ -337,6 +370,45 @@ mod tests {
         assert_eq!(beats.len(), 5);
         assert_eq!(beats[0], BeatPos { bar: 0, beat: 0 });
         assert_eq!(beats[4], BeatPos { bar: 1, beat: 0 });
+    }
+
+    #[test]
+    fn virtual_pad_and_pedal_emit_events() {
+        let (mut e, mut c) = engine();
+        c.send(Command::TriggerPad {
+            pad: 1,
+            velocity: 90,
+        })
+        .unwrap();
+        c.send(Command::Pedal {
+            button: 0,
+            pressed: true,
+        })
+        .unwrap();
+        c.send(Command::Pedal {
+            button: 9,
+            pressed: true,
+        })
+        .unwrap(); // out of range: ignored
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        e.process(std::iter::empty(), &mut l, &mut r);
+        assert_eq!(
+            c.poll(),
+            Some(Event::Pad {
+                pad: 1,
+                velocity: 90
+            })
+        );
+        assert_eq!(
+            c.poll(),
+            Some(Event::Pedal {
+                button: 0,
+                pressed: true,
+                clock: 0
+            })
+        );
+        assert_eq!(c.poll(), None);
+        assert!(first_nonzero(&l).is_some());
     }
 
     #[test]
