@@ -19,6 +19,7 @@ midi_inputs = ["LPD8", "Pedal"] # fragmenty nazw źródeł MIDI; [] = wszystkie 
 drum_channel = 1
 pad_notes = [36, 37, 38, 39, 40, 41, 42, 43]
 knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # K1 master, K2 perkusja, K3 metronom, K4 pętle
+track_channel = 2   # program 2 LPD8: te same nuty i CC; pady = wybór ścieżki, gałki = głośności ścieżek
 
 # Pedał: Note On (vel 127) przy wciśnięciu, Note Off przy puszczeniu.
 pedal_channel = 16
@@ -31,3 +32,7 @@ hold_ms = 800.0           # pedał 1 przytrzymany: cofnij warstwę; pedał 2: st
 clear_hold_ms = 2000.0    # pedał 1 przytrzymany dłużej: wyczyść ścieżkę
 min_loop_ms = 300.0
 # latency_samples = 300   # opóźnienie wejście→wyjście; domyślnie z JACK
+
+[paths]
+# sessions = "~/Muzyka/looper/sesje"   # domyślnie ~/.local/share/looper/sessions
+# samples = "~/Muzyka/sample"          # pliki WAV do padów; domyślnie ~/.local/share/looper/samples

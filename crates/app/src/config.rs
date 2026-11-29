@@ -1,7 +1,7 @@
 //! User configuration (`looper.toml`). Every field has a default, so the file is optional
 //! and may contain only what differs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use engine::looper::LooperConfig;
@@ -15,6 +15,42 @@ pub struct Config {
     pub jack: JackConfig,
     pub midi: MidiConfig,
     pub looper: LooperSection,
+    pub paths: PathsConfig,
+}
+
+/// Where sessions and pad samples live. Empty: the defaults under ~/.local/share/looper.
+/// `~/` is expanded.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsConfig {
+    pub sessions: String,
+    pub samples: String,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home().join(fallback), PathBuf::from)
+        .join("looper")
+}
+
+pub fn data_dir() -> PathBuf {
+    xdg("XDG_DATA_HOME", ".local/share")
+}
+
+pub fn config_dir() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +144,8 @@ pub struct MidiConfig {
     pub drum_channel: u8,
     pub pad_notes: [u8; PADS],
     pub knob_ccs: [u8; KNOBS],
+    /// LPD8 program 2: pads select tracks, knobs set track volumes.
+    pub track_channel: u8,
     pub pedal_channel: u8,
     pub pedal_notes: [u8; PEDAL_BUTTONS],
 }
@@ -119,6 +157,7 @@ impl Default for MidiConfig {
             drum_channel: m.drum_channel + 1,
             pad_notes: m.pad_notes,
             knob_ccs: m.knob_ccs,
+            track_channel: m.track_channel + 1,
             pedal_channel: m.pedal_channel + 1,
             pedal_notes: m.pedal_notes,
         }
@@ -129,6 +168,7 @@ impl MidiConfig {
     pub fn to_map(&self) -> Result<MidiMap> {
         for (name, ch) in [
             ("drum_channel", self.drum_channel),
+            ("track_channel", self.track_channel),
             ("pedal_channel", self.pedal_channel),
         ] {
             if !(1..=16).contains(&ch) {
@@ -139,6 +179,7 @@ impl MidiConfig {
             drum_channel: self.drum_channel - 1,
             pad_notes: self.pad_notes,
             knob_ccs: self.knob_ccs,
+            track_channel: self.track_channel - 1,
             pedal_channel: self.pedal_channel - 1,
             pedal_notes: self.pedal_notes,
             ..MidiMap::default()
@@ -147,6 +188,22 @@ impl MidiConfig {
 }
 
 impl Config {
+    pub fn sessions_dir(&self) -> PathBuf {
+        if self.paths.sessions.is_empty() {
+            data_dir().join("sessions")
+        } else {
+            expand(&self.paths.sessions)
+        }
+    }
+
+    pub fn samples_dir(&self) -> PathBuf {
+        if self.paths.samples.is_empty() {
+            data_dir().join("samples")
+        } else {
+            expand(&self.paths.samples)
+        }
+    }
+
     /// Loads `path` if given; otherwise `looper.toml` in the current directory if it exists.
     pub fn load(path: Option<&Path>) -> Result<Config> {
         let path = match path {
@@ -179,4 +236,55 @@ mod tests {
         let c: Config = toml::from_str(text).unwrap();
         c.midi.to_map().unwrap();
     }
+}
+
+/// Latency measured by calibration, remembered per sample rate and buffer size
+/// in `~/.config/looper/calibration.toml`.
+#[derive(Debug, Deserialize, serde::Serialize, Default)]
+struct CalibrationFile {
+    #[serde(default)]
+    entries: Vec<CalibrationEntry>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct CalibrationEntry {
+    sample_rate: u32,
+    buffer_size: u32,
+    latency: u32,
+}
+
+fn calibration_path() -> PathBuf {
+    config_dir().join("calibration.toml")
+}
+
+fn read_calibrations() -> CalibrationFile {
+    std::fs::read_to_string(calibration_path())
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn saved_latency(sample_rate: u32, buffer_size: u32) -> Option<u32> {
+    read_calibrations()
+        .entries
+        .iter()
+        .find(|e| e.sample_rate == sample_rate && e.buffer_size == buffer_size)
+        .map(|e| e.latency)
+}
+
+pub fn save_latency(sample_rate: u32, buffer_size: u32, latency: u32) -> Result<PathBuf> {
+    let mut file = read_calibrations();
+    file.entries
+        .retain(|e| !(e.sample_rate == sample_rate && e.buffer_size == buffer_size));
+    file.entries.push(CalibrationEntry {
+        sample_rate,
+        buffer_size,
+        latency,
+    });
+    let path = calibration_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, toml::to_string(&file)?)?;
+    Ok(path)
 }

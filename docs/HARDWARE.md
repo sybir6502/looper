@@ -8,11 +8,12 @@ Cztery programy kontrolera = cztery warstwy, rozróżniane po **kanale MIDI**
 | Program | Kanał | Pady | Gałki |
 |---|---|---|---|
 | 1 Perkusja | 1 | 8 brzmień zestawu | K1 master, K2 perkusja, K3 metronom, K4 pętle, reszta wolna |
-| 2 Ścieżki | 2 | wybór / mute ścieżek 1-8 | głośności ścieżek |
+| 2 Ścieżki | 2 | wybór ścieżek 1-8 | głośności ścieżek 1-8 |
 | 3 Sample | 3 | one-shoty i frazy | głośności, filtry |
 | 4 Efekty | 4 | włącz/wyłącz efekty | parametry efektów |
 
-Zaimplementowany jest program 1. Domyślne nuty padów 36-43 i CC gałek 70-77 trzeba
+Zaimplementowane są programy 1 i 2 (program 2 używa tych samych nut i CC co program 1,
+tylko na kanale 2 - ustaw tak w edytorze Akai). Domyślne nuty padów 36-43 i CC gałek 70-77 trzeba
 potwierdzić na sprzęcie - program wypisuje każdy nieprzypisany komunikat
 (`MIDI (nieprzypisane) kanał N: [..]`), a wartości ustawia się w `looper.toml`.
 Sterowanie diodami padów - później, do sprawdzenia, czy kontroler na to pozwala.
@@ -47,7 +48,9 @@ Class-compliant (`snd-usb-audio`), 2 wejścia / 2 wyjścia.
 - **Direct Monitor**: w stronę INPUT = monitoring sprzętowy bez opóźnienia (sucho);
   na PLAYBACK, gdy monitorujemy przez program (z efektami). Nie oba naraz - słychać
   podwójny sygnał z przesunięciem.
-- Kalibracja opóźnienia (planowana): kabel OUT L → IN 1, program mierzy przesunięcie impulsu.
+- **Kalibracja opóźnienia** (GUI: „Kalibracja opóźnienia…”, konsola: `calibrate`): kabel
+  OUT L → IN 1 (lub IN 2), gałka wejścia nisko, Direct Monitor na PLAYBACK. Wynik jest
+  zapamiętywany dla danej częstotliwości i bufora; po zmianie bufora skalibruj ponownie.
 
 ## Linux
 

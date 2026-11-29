@@ -40,7 +40,7 @@ samym callbacku, z dokładnością do próbki (blok jest dzielony w miejscach zd
 | Crate | Rola | Stan |
 |---|---|---|
 | `crates/engine` (`looper-engine`) | silnik czasu rzeczywistego, bez zależności od JACK | transport, metronom, perkusja, looper, mapowanie MIDI |
-| `crates/app` (`looper`) | klient JACK, konfiguracja, GUI (egui) i konsola `--headless` | działa |
+| `crates/app` (`looper`) | klient JACK, konfiguracja, sesje, pliki WAV, GUI (egui) i konsola `--headless`; wspólna logika w `control.rs` | działa |
 | `midi-map`, `fx`, `analysis`, `model` | wydzielane, gdy urosną | planowane |
 
 ## Protokół
@@ -95,8 +95,40 @@ w wątku audio przerywa testy.
 | 1 | nagraj / zamknij pętlę / dogrywaj / koniec dogrywki | cofnij warstwę (lub anuluj nagranie) | wyczyść ścieżkę |
 | 2 | następna ścieżka | start / stop transportu | - |
 
+Każda ścieżka ma własną głośność (suwak w kafelku, gałki LPD8 w programie 2).
+
 Do zrobienia: pętle 2×/4× dłuższe od bazowej, korekta liczby taktów (×2/÷2), przenikanie
-na granicach pętli, kalibracja opóźnienia, monitoring programowy z efektami.
+na granicach pętli, monitoring programowy z efektami.
+
+## Kalibracja opóźnienia
+
+`calibration.rs`: 6 impulsów co 0,4 s na wyjście (reszta wyciszona), na każdym wejściu szukany
+jest największy próbkowy szczyt w oknie po impulsie. Pozycja szczytu = opóźnienie (filtry
+przetworników mają liniową fazę, więc szczyt odpowiedzi impulsowej leży w ich opóźnieniu).
+Wynik ważny, gdy wszystkie impulsy słychać (> -34 dBFS) i zgadzają się co do 4 próbek;
+liczona jest mediana. Aplikacja zapisuje wynik w `~/.config/looper/calibration.toml`
+dla pary (częstotliwość, bufor). Kolejność źródeł: `looper.toml` > kalibracja > JACK.
+
+## Sesje
+
+Katalog sesji (`~/.local/share/looper/sessions/<nazwa>/`): `session.toml` (tempo, pętla,
+głośności, ustawienia ścieżek, pady) oraz WAV 32-bit float mono: `t<ścieżka>-l<warstwa>.wav`
+i `pad<n>.wav`. Warstwy zostają osobno, więc cofanie działa też po wczytaniu.
+
+- **Zapis**: aplikacja wysyła `Command::Export` z przygotowanymi buforami; silnik kopiuje pętle
+  porcjami po 32k próbek na blok (żeby nie przekroczyć budżetu czasu), zwraca zadanie kolejką;
+  pliki pisze osobny wątek - najpierw do katalogu tymczasowego, potem podmiana.
+- **Odczyt**: wątek czyta pliki (z przeliczeniem częstotliwości, jeśli sesja powstała przy innej),
+  `Command::LoadSession` instaluje pętle w silniku, transport czeka zatrzymany.
+
+## Sample padów
+
+`padrec.rs`: nagranie z wejścia startuje samo, gdy sygnał przekroczy -34 dBFS (z 10 ms
+zapasu z historii wejścia), kończy się po 1,5 s ciszy, ręcznie albo po 10 s. Surowe nagranie
+wraca do aplikacji, która obcina ciszę, dodaje wyciszenie końca i instaluje sampel
+(`Command::SetPadSample`; stary bufor wraca do zwolnienia). Pliki WAV z katalogu sampli
+są miksowane do mono i przeliczane na częstotliwość silnika (rubato).
+
 
 ## Funkcje studyjne (planowane)
 
@@ -110,9 +142,11 @@ Efekty: najpierw proste wbudowane, potem hosting LV2 (m.in. x42-autotune na żyw
 2. ✅ Perkusja z LPD8: velocity, choke group hi-hatu, dokładność co do próbki. Odczyt pedału.
 3. Sekwencer: nagrywanie z padów do patternu, kwantyzacja, swing.
 4. ✅ Looper audio: wejścia, pierwsza pętla = tempo, overdub warstwami, undo, auto-advance,
-   kompensacja opóźnienia (z JACK), spóźnione wciśnięcie. Do zrobienia: kalibracja, pętle 2×/4×.
+   kompensacja opóźnienia, kalibracja, głośność ścieżek, spóźnione wciśnięcie.
+   Do zrobienia: pętle 2×/4×, przenikanie na granicach.
 5. UI live (egui) - ✅ wersja wstępna: ścieżki loopera, wirtualne pady i pedał (dotyk,
    klawiatura), transport, głośności, wskaźniki wejść, log. Do zrobienia: przebiegi, MIDI learn.
-6. Zapis/odczyt projektu i scen.
+6. ✅ Zapis/odczyt sesji (pętle z warstwami, sample padów, miks). Do zrobienia: sceny.
+   ✅ Sample padów z plików WAV i nagrywane z wejścia.
 7. Efekty, potem LV2.
 8. Autotune, harmonie, warp „po fakcie”.

@@ -62,6 +62,9 @@ pub enum Action {
     PedalDown(usize),
     PedalUp(usize),
     Param(Param, f32),
+    /// Track layer (LPD8 program 2): knob = track volume, pad = select track.
+    TrackVolume(usize, f32),
+    SelectTrack(usize),
     /// Recognised but intentionally without effect (e.g. pad release).
     Ignored,
     Unmapped,
@@ -76,6 +79,8 @@ pub struct MidiMap {
     pub pad_notes: [u8; PADS],
     pub knob_ccs: [u8; KNOBS],
     pub knob_params: [Option<Param>; KNOBS],
+    /// Channel of the track layer (LPD8 program 2); same pad notes and knob CCs.
+    pub track_channel: u8,
     pub pedal_channel: u8,
     pub pedal_notes: [u8; PEDAL_BUTTONS],
 }
@@ -94,6 +99,7 @@ impl Default for MidiMap {
             pad_notes: [36, 37, 38, 39, 40, 41, 42, 43],
             knob_ccs: [70, 71, 72, 73, 74, 75, 76, 77],
             knob_params,
+            track_channel: 1,
             pedal_channel: 15,
             pedal_notes: [60, 62],
         }
@@ -112,6 +118,11 @@ impl MidiMap {
                 .then(|| self.pad_notes.iter().position(|&n| n == note))
                 .flatten()
         };
+        let track_pad = |channel: u8, note: u8| {
+            (channel == self.track_channel)
+                .then(|| self.pad_notes.iter().position(|&n| n == note))
+                .flatten()
+        };
         match msg {
             MidiMessage::NoteOn {
                 channel,
@@ -122,6 +133,8 @@ impl MidiMap {
                     Action::PedalDown(b)
                 } else if let Some(pad) = pad(channel, note) {
                     Action::Pad { pad, velocity }
+                } else if let Some(track) = track_pad(channel, note) {
+                    Action::SelectTrack(track)
                 } else {
                     Action::Unmapped
                 }
@@ -129,7 +142,7 @@ impl MidiMap {
             MidiMessage::NoteOff { channel, note } => {
                 if let Some(b) = pedal(channel, note) {
                     Action::PedalUp(b)
-                } else if pad(channel, note).is_some() {
+                } else if pad(channel, note).is_some() || track_pad(channel, note).is_some() {
                     // Pad releases are ignored for now (one-shot drums).
                     Action::Ignored
                 } else {
@@ -146,6 +159,17 @@ impl MidiMap {
                 .position(|&c| c == controller)
                 .and_then(|k| self.knob_params[k])
                 .map_or(Action::Unmapped, |p| Action::Param(p, value as f32 / 127.0)),
+            MidiMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            } if channel == self.track_channel => self
+                .knob_ccs
+                .iter()
+                .position(|&c| c == controller)
+                .map_or(Action::Unmapped, |k| {
+                    Action::TrackVolume(k, value as f32 / 127.0)
+                }),
             _ => Action::Unmapped,
         }
     }
@@ -167,6 +191,19 @@ mod tests {
     }
 
     #[test]
+    fn maps_track_layer() {
+        let m = MidiMap::default();
+        assert_eq!(
+            m.map(MidiMessage::parse(&[0x91, 38, 100])),
+            Action::SelectTrack(2)
+        );
+        assert_eq!(
+            m.map(MidiMessage::parse(&[0xB1, 77, 127])),
+            Action::TrackVolume(7, 1.0)
+        );
+    }
+
+    #[test]
     fn maps_pedal_and_pads() {
         let m = MidiMap::default();
         assert_eq!(
@@ -184,9 +221,9 @@ mod tests {
                 velocity: 100
             }
         );
-        // Same note on another channel is not a pad.
+        // Same note on an unmapped channel is not a pad.
         assert_eq!(
-            m.map(MidiMessage::parse(&[0x91, 38, 100])),
+            m.map(MidiMessage::parse(&[0x92, 38, 100])),
             Action::Unmapped
         );
         assert_eq!(

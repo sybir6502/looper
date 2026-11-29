@@ -2,7 +2,9 @@
 //! deallocation on the audio path aborts the test run.
 
 use super::*;
-use looper::TrackState;
+use calibration::CalibrationResult;
+use looper::{ExportItem, TrackData, TrackState};
+use padrec::PadRecState;
 
 const SR: u32 = 48_000;
 const BLOCK: usize = 64;
@@ -79,17 +81,36 @@ impl Rig {
     fn run_until(&mut self, until: u64, input: &impl Fn(u64) -> f32) {
         while self.clock < until {
             let in1: [f32; BLOCK] = std::array::from_fn(|i| input(self.clock + i as u64));
-            let in2 = [0.0; BLOCK];
-            let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
-            let e = &mut self.e;
-            assert_no_alloc::assert_no_alloc(|| {
-                e.process(std::iter::empty(), [&in1, &in2], &mut l, &mut r)
+            self.run_block(in1);
+        }
+    }
+
+    /// Like `run_until`, but input 1 hears the output `delay` samples later (a cable).
+    fn run_loopback(&mut self, until: u64, delay: u64) {
+        assert!(delay >= BLOCK as u64);
+        while self.clock < until {
+            let in1: [f32; BLOCK] = std::array::from_fn(|i| {
+                let t = self.clock + i as u64;
+                t.checked_sub(delay)
+                    .and_then(|s| self.out.get(s as usize))
+                    .copied()
+                    .unwrap_or(0.0)
             });
-            self.out.extend_from_slice(&l);
-            self.clock += BLOCK as u64;
-            while let Some(ev) = self.c.poll() {
-                self.events.push(ev);
-            }
+            self.run_block(in1);
+        }
+    }
+
+    fn run_block(&mut self, in1: [f32; BLOCK]) {
+        let in2 = [0.0; BLOCK];
+        let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+        let e = &mut self.e;
+        assert_no_alloc::assert_no_alloc(|| {
+            e.process(std::iter::empty(), [&in1, &in2], &mut l, &mut r)
+        });
+        self.out.extend_from_slice(&l);
+        self.clock += BLOCK as u64;
+        while let Some(ev) = self.c.poll() {
+            self.events.push(ev);
         }
     }
 
@@ -418,4 +439,149 @@ fn tempo_is_locked_while_a_loop_exists() {
     rig.run_until(rig.clock + 64, &silence);
     assert!(rig.has(|e| matches!(e, Event::Warning(_))));
     assert!(!rig.has(|e| matches!(e, Event::Bpm(b) if close(*b, 90.0))));
+}
+
+// ------------------------------------------------------------------ volume, sessions
+
+#[test]
+fn track_volume_scales_playback() {
+    let mut rig = Rig::new();
+    let t1 = rig.first_loop();
+    rig.cmd(Command::Track {
+        track: 0,
+        action: TrackAction::SetVolume(0.5),
+    });
+    rig.run_until(t1 + 2 * BAR, &silence);
+    assert_eq!(rig.track(0).unwrap().volume, 0.5);
+    assert!(close(rig.out_at(t1 + BAR + 1000), LOOP_GAIN * 0.25));
+}
+
+#[test]
+fn track_layer_knob_sets_volume() {
+    let mut rig = Rig::new();
+    rig.first_loop();
+    let cc = [0xB1u8, 70, 0]; // LPD8 program 2, knob 1 to zero
+    let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+    rig.e
+        .process([(0u32, &cc[..])].into_iter(), [&[], &[]], &mut l, &mut r);
+    while let Some(ev) = rig.c.poll() {
+        rig.events.push(ev);
+    }
+    assert_eq!(rig.track(0).unwrap().volume, 0.0);
+}
+
+#[test]
+fn export_then_load_restores_loops() {
+    let mut rig = Rig::new();
+    let t1 = rig.first_loop();
+    rig.cmd(Command::Export(Box::new(ExportJob::new(vec![
+        ExportItem {
+            track: 0,
+            layer: 0,
+            data: vec![0.0; BAR as usize].into_boxed_slice(),
+        },
+    ]))));
+    // A whole loop is copied in chunks over several blocks.
+    let mut job = None;
+    while job.is_none() {
+        rig.run_until(rig.clock + 64, &silence);
+        job = rig.c.take_export();
+    }
+    let mut job = job.unwrap();
+    assert!(job.complete);
+    let data = std::mem::take(&mut job.items[0].data);
+    assert_eq!(data[1000], 1.0); // raw recorded input, before any gain
+
+    rig.cmd(Command::ClearAll);
+    rig.run_until(rig.clock + 64, &silence);
+    rig.cmd(Command::LoadSession(Box::new(SessionData {
+        loop_len: BAR,
+        bars: 1,
+        samples_per_beat: BAR as f64 / 4.0,
+        tracks: vec![TrackData {
+            input: 1,
+            muted: false,
+            volume: 0.5,
+            layers: vec![data],
+        }],
+    })));
+    rig.run_until(rig.clock + 64, &silence);
+    let info = rig.track(0).unwrap();
+    assert_eq!(
+        (info.state, info.layers, info.input),
+        (TrackState::Playing, 1, 1)
+    );
+    assert_eq!(rig.selected(), Some(1));
+    assert!(rig.has(|e| matches!(e, Event::Loop { len: BAR, bars: 1, bpm } if close(*bpm, 120.0))));
+
+    let start = rig.clock;
+    rig.cmd(Command::Play);
+    rig.run_until(start + BAR, &silence);
+    assert!(close(rig.out_at(start + 1000), LOOP_GAIN * 0.25));
+    let _ = t1;
+}
+
+// ------------------------------------------------------------------ calibration, pads
+
+#[test]
+fn calibration_measures_loopback_delay() {
+    let mut rig = Rig::new();
+    rig.cmd(Command::Calibrate);
+    rig.run_loopback(3 * SR as u64, 300);
+    assert!(rig.has(|e| *e == Event::CalibrationStarted));
+    let result = rig.events.iter().find_map(|e| match e {
+        Event::Calibration(r) => Some(*r),
+        _ => None,
+    });
+    assert!(matches!(
+        result,
+        Some(CalibrationResult::Measured {
+            latency: 300,
+            input: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn pad_can_be_recorded_and_replaced() {
+    let mut rig = Rig::new();
+    rig.cmd(Command::RecordPad(Some((5, 0))));
+    let sound = |t: u64| if (2000..3000).contains(&t) { 0.5 } else { 0.0 };
+    rig.run_until(2 * SR as u64, &sound);
+    assert!(rig.has(|e| *e
+        == Event::PadRecord {
+            pad: 5,
+            state: PadRecState::Recording
+        }));
+    assert!(rig.has(|e| *e
+        == Event::PadRecord {
+            pad: 5,
+            state: PadRecState::Idle
+        }));
+    let recordings = rig.c.take_pad_recordings();
+    assert_eq!(recordings.len(), 1);
+    assert_eq!(recordings[0].0, 5);
+    assert_eq!(recordings[0].1[480], 0.5); // after the 10 ms pre-roll
+
+    rig.cmd(Command::SetPadSample {
+        pad: 5,
+        data: vec![0.5; 100].into_boxed_slice(),
+    });
+    rig.cmd(Command::TriggerPad {
+        pad: 5,
+        velocity: 127,
+    });
+    let at = rig.clock;
+    rig.run_until(at + 64, &silence);
+    // 0.5 × drum gain 0.81 × master 0.81
+    assert!(close(rig.out_at(at), 0.5 * 0.81 * 0.81));
+    // A second recording works too (the buffer came back).
+    rig.cmd(Command::RecordPad(Some((1, 0))));
+    rig.run_until(rig.clock + 64, &silence);
+    assert!(rig.has(|e| *e
+        == Event::PadRecord {
+            pad: 1,
+            state: PadRecState::Waiting
+        }));
 }

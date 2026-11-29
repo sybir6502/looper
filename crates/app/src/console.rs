@@ -1,21 +1,20 @@
 //! Text console front-end (`--headless`): for testing without a display.
 
 use std::io::BufRead;
-use std::sync::atomic::Ordering;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use engine::Command;
 use engine::looper::{INPUTS, TRACKS, TrackAction};
-use engine::{Command, Controller};
+use engine::midi::PADS;
 
-use crate::audio::Session;
-use crate::events::EventDescriber;
+use crate::audiofile;
+use crate::control::App;
+use crate::sessions;
 
-pub fn run(ctl: &mut Controller, session: &Session, duration: Option<f64>, verbose: bool) {
-    for line in &session.connections {
-        println!("  {line}");
-    }
-    print_help(&session.pad_names);
+pub fn run(app: &mut App, duration: Option<f64>) {
+    print_help(app);
 
     // Stdin is read on its own thread so the loop below can keep draining engine events.
     let (line_tx, line_rx) = mpsc::channel::<String>();
@@ -28,23 +27,13 @@ pub fn run(ctl: &mut Controller, session: &Session, duration: Option<f64>, verbo
     });
 
     let started = Instant::now();
-    let mut describer = EventDescriber::new(session.sample_rate, &session.pad_names);
-    let mut last_xruns = 0;
     loop {
-        while let Some(ev) = ctl.poll() {
-            if let Some(line) = describer.describe(&ev, verbose) {
-                println!("{line}");
-            }
+        app.update(|_| {});
+        for line in app.take_log() {
+            println!("{line}");
         }
-
-        let x = session.xruns.load(Ordering::Relaxed);
-        if x != last_xruns {
-            println!("! xrun (razem {x}) - rozważ większy bufor");
-            last_xruns = x;
-        }
-
         while let Ok(line) = line_rx.try_recv() {
-            if !handle_line(ctl, line.trim(), &session.pad_names) {
+            if !handle_line(app, line.trim()) {
                 return;
             }
         }
@@ -55,54 +44,66 @@ pub fn run(ctl: &mut Controller, session: &Session, duration: Option<f64>, verbo
     }
 }
 
-fn print_help(pad_names: &[&str]) {
+fn print_help(app: &App) {
+    let pads: Vec<String> = (0..PADS)
+        .map(|p| format!("{}={}", p + 1, app.pads.name(p)))
+        .collect();
     println!(
         "\nKomendy: play | stop | bpm <n> | metro on|off | pad <1-8> [vel] | help | quit\n\
-         Looper:  pedal [1|2] | tap <ścieżka> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2> | sel <ś>\n\
+         Looper:  pedal [1|2] | tap <ś> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2>\n\
+         \x20        sel <ś> | vol <ś> <0-100> | calibrate\n\
+         Sesje:   save [nazwa] | load <nazwa> | sessions\n\
+         Pady:    samples | padfile <n> <plik.wav> | padrec <n> <1|2> | padstop | padreset <n>\n\
          Pady: {}\n",
-        pad_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| format!("{}={n}", i + 1))
-            .collect::<Vec<_>>()
-            .join(" ")
+        pads.join(" ")
     );
 }
 
 /// Returns false when the user asked to quit.
-fn handle_line(ctl: &mut Controller, line: &str, pad_names: &[&str]) -> bool {
+fn handle_line(app: &mut App, line: &str) -> bool {
     let mut words = line.split_whitespace();
-    let cmds: Vec<Command> = match (words.next(), words.next(), words.next()) {
-        (None, ..) => return true,
-        (Some("quit" | "q" | "exit"), ..) => return false,
-        (Some("help" | "h" | "?"), ..) => {
-            print_help(pad_names);
+    let (Some(cmd), arg1, arg2) = (words.next(), words.next(), words.next()) else {
+        return true;
+    };
+    let track = |t: Option<&str>| {
+        t.and_then(|t| t.parse::<usize>().ok())
+            .filter(|t| (1..=TRACKS).contains(t))
+            .map(|t| t - 1)
+    };
+    let pad = |p: Option<&str>| {
+        p.and_then(|p| p.parse::<usize>().ok())
+            .filter(|p| (1..=PADS).contains(p))
+            .map(|p| p - 1)
+    };
+    let input = |i: Option<&str>| {
+        i.and_then(|i| i.parse::<u8>().ok())
+            .filter(|i| (1..=INPUTS as u8).contains(i))
+            .map(|i| i - 1)
+    };
+
+    let cmds: Vec<Command> = match (cmd, arg1, arg2) {
+        ("quit" | "q" | "exit", ..) => return false,
+        ("help" | "h" | "?", ..) => {
+            print_help(app);
             return true;
         }
-        (Some("play" | "p"), ..) => vec![Command::Play],
-        (Some("stop" | "s"), ..) => vec![Command::Stop],
-        (Some("bpm"), Some(v), _) => match v.parse() {
+        ("play" | "p", ..) => vec![Command::Play],
+        ("stop" | "s", ..) => vec![Command::Stop],
+        ("bpm", Some(v), _) => match v.parse() {
             Ok(bpm) => vec![Command::SetBpm(bpm)],
             Err(_) => return complain(line),
         },
-        (Some("metro" | "m"), Some("on"), _) => vec![Command::SetMetronome(true)],
-        (Some("metro" | "m"), Some("off"), _) => vec![Command::SetMetronome(false)],
-        (Some("pad"), Some(p), vel) => {
-            let pad = p
-                .parse::<usize>()
-                .ok()
-                .filter(|p| (1..=pad_names.len()).contains(p));
+        ("metro" | "m", Some("on"), _) => vec![Command::SetMetronome(true)],
+        ("metro" | "m", Some("off"), _) => vec![Command::SetMetronome(false)],
+        ("pad", p, vel) => {
             let vel = vel.map_or(Ok(100), str::parse::<u8>);
-            match (pad, vel) {
-                (Some(pad), Ok(velocity)) => vec![Command::TriggerPad {
-                    pad: pad - 1,
-                    velocity,
-                }],
+            match (pad(p), vel) {
+                (Some(pad), Ok(velocity)) => vec![Command::TriggerPad { pad, velocity }],
                 _ => return complain(line),
             }
         }
         // Press and release in one go (a tap).
-        (Some("pedal"), b, _) => {
+        ("pedal", b, _) => {
             let button = match b.map(str::parse::<usize>) {
                 None => 0,
                 Some(Ok(b @ 1..=2)) => b - 1,
@@ -119,35 +120,89 @@ fn handle_line(ctl: &mut Controller, line: &str, pad_names: &[&str]) -> bool {
                 },
             ]
         }
-        (Some("clear"), Some("all"), _) => vec![Command::ClearAll],
-        (Some(cmd @ ("tap" | "undo" | "clear" | "mute" | "sel" | "in")), Some(t), arg) => {
-            let Some(track) = t.parse::<usize>().ok().filter(|t| (1..=TRACKS).contains(t)) else {
+        ("clear", Some("all"), _) => vec![Command::ClearAll],
+        ("sel", t, _) => match track(t) {
+            Some(t) => vec![Command::SelectTrack(t)],
+            None => return complain(line),
+        },
+        ("tap" | "undo" | "clear" | "mute" | "in" | "vol", t, arg) => {
+            let Some(t) = track(t) else {
                 return complain(line);
             };
-            let track = track - 1;
-            let action = match (cmd, arg.map(str::parse::<u8>)) {
-                ("sel", _) => return send(ctl, vec![Command::SelectTrack(track)]),
+            let action = match (cmd, arg) {
                 ("tap", _) => TrackAction::Tap,
                 ("undo", _) => TrackAction::Undo,
                 ("clear", _) => TrackAction::Clear,
                 ("mute", _) => TrackAction::ToggleMute,
-                ("in", Some(Ok(i))) if (1..=INPUTS as u8).contains(&i) => {
-                    TrackAction::SetInput(i - 1)
-                }
+                ("in", i) => match input(i) {
+                    Some(i) => TrackAction::SetInput(i),
+                    None => return complain(line),
+                },
+                ("vol", Some(v)) => match v.parse::<f32>() {
+                    Ok(v) => TrackAction::SetVolume(v / 100.0),
+                    Err(_) => return complain(line),
+                },
                 _ => return complain(line),
             };
-            vec![Command::Track { track, action }]
+            vec![Command::Track { track: t, action }]
         }
+        ("calibrate", ..) => {
+            app.calibrate();
+            return true;
+        }
+        ("save", name, _) => {
+            let name = name.map_or_else(sessions::default_name, str::to_string);
+            app.save_session(&name);
+            return true;
+        }
+        ("load", Some(name), _) => {
+            app.load_session(name);
+            return true;
+        }
+        ("sessions", ..) => {
+            let list = app.sessions.list();
+            println!(
+                "sesje w {}: {}",
+                app.sessions.dir().display(),
+                list.join(", ")
+            );
+            return true;
+        }
+        ("samples", ..) => {
+            for path in audiofile::list_wavs(&app.samples_dir) {
+                println!("  {}", path.display());
+            }
+            return true;
+        }
+        ("padfile", p, Some(path)) => match pad(p) {
+            Some(p) => {
+                app.load_pad_file(p, Path::new(path));
+                return true;
+            }
+            None => return complain(line),
+        },
+        ("padrec", p, i) => match (pad(p), input(i)) {
+            (Some(p), Some(i)) => {
+                app.record_pad(p, i);
+                return true;
+            }
+            _ => return complain(line),
+        },
+        ("padstop", ..) => {
+            app.stop_pad_recording();
+            return true;
+        }
+        ("padreset", p, _) => match pad(p) {
+            Some(p) => {
+                app.reset_pad(p);
+                return true;
+            }
+            None => return complain(line),
+        },
         _ => return complain(line),
     };
-    send(ctl, cmds)
-}
-
-fn send(ctl: &mut Controller, cmds: Vec<Command>) -> bool {
     for cmd in cmds {
-        if ctl.send(cmd).is_err() {
-            println!("! kolejka poleceń pełna");
-        }
+        app.send(cmd);
     }
     true
 }

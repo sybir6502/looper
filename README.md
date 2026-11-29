@@ -4,8 +4,9 @@ Sampler, sekwencer i looper do grania na żywo - Rust, Linux, PipeWire/JACK.
 Perkusja z kontrolera MIDI (AKAI LPD8 MK2), pętle sterowane pedałem MIDI,
 nagrywanie basu i wokali, a „po fakcie” autotune, harmonie i dociąganie do siatki.
 
-Status: **prototyp** - looper (8 ścieżek, pierwsza pętla wyznacza tempo, overdub, undo),
-perkusja z padów (LPD8, ekran dotykowy, klawiatura), pedał MIDI, metronom, GUI.
+Status: **prototyp** - looper (8 ścieżek, pierwsza pętla wyznacza tempo, overdub, undo,
+głośność ścieżek), perkusja i sample z padów (LPD8, ekran dotykowy, klawiatura; pliki WAV
+lub nagrania z wejścia), sesje, kalibracja opóźnienia, pedał MIDI, metronom, GUI.
 Szczegóły: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Uruchomienie
@@ -48,13 +49,25 @@ Bez prawdziwego wejścia możesz nagrać np. metronom lub pady, jeśli podłącz
 programu do jego wejścia w qpwgraph. Słyszenie siebie podczas nagrywania zapewnia gałka
 Direct Monitor w UMC202HD.
 
+### Kalibracja, sample, sesje
+
+- **Kalibracja opóźnienia** (raz, potem po zmianie bufora): kabel z wyjścia OUT L do wejścia,
+  „Kalibracja opóźnienia…” → Start. Dzięki niej nagrania trafiają w rytm.
+- **Sample pod padami**: „Edytuj pady…”, dotknij pada - okno pozwala nagrać dźwięk z IN1/IN2
+  (startuje sam, gdy zagrasz), wybrać plik WAV z katalogu sampli albo wrócić do dźwięku
+  wbudowanego. Katalog sampli: `~/.local/share/looper/samples` (lub `[paths]` w `looper.toml`).
+- **Sesje**: przycisk „Sesja: …” na górze - zapis pod nazwą i wczytanie zapisanych. Sesja
+  zawiera pętle z warstwami, sample padów, głośności i tempo; po wczytaniu naciśnij Start.
+
 Pady i pedał z GUI mają kilka ms większe opóźnienie niż MIDI - do testów wystarczy,
 do grania lepszy jest LPD8.
 
 ### Konsola (`--headless`)
 
 Komendy: `play`, `stop`, `bpm 100`, `metro on|off`, `pad 1 [vel]`, `pedal [1|2]`,
-`tap <ś>`, `undo <ś>`, `clear <ś>|all`, `mute <ś>`, `in <ś> <1|2>`, `sel <ś>`, `help`, `quit`.
+`tap <ś>`, `undo <ś>`, `clear <ś>|all`, `mute <ś>`, `in <ś> <1|2>`, `sel <ś>`, `vol <ś> <0-100>`,
+`calibrate`, `save [nazwa]`, `load <nazwa>`, `sessions`, `samples`, `padfile <n> <plik>`,
+`padrec <n> <1|2>`, `padstop`, `padreset <n>`, `help`, `quit`.
 
 ## Testy
 

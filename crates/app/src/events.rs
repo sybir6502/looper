@@ -3,6 +3,7 @@
 use engine::Event;
 use engine::looper::TrackState;
 use engine::midi::PEDAL_BUTTONS;
+use engine::padrec::PadRecState;
 
 pub fn state_name(state: TrackState) -> &'static str {
     match state {
@@ -77,6 +78,19 @@ impl EventDescriber {
             ),
             Event::LoopReset => "wyczyszczono wszystko - następna pętla wyznaczy tempo".into(),
             Event::Warning(w) => format!("! {w}"),
+            Event::Metronome(on) => {
+                format!("metronom {}", if on { "włączony" } else { "wyłączony" })
+            }
+            Event::PadRecord { pad, state } => match state {
+                PadRecState::Waiting => format!("pad {}: czekam na dźwięk…", pad + 1),
+                PadRecState::Recording => {
+                    format!("pad {}: nagrywam (stop lub cisza kończy)", pad + 1)
+                }
+                PadRecState::Idle => return None,
+            },
+            Event::SessionBusy => "! poprzedni zapis jeszcze trwa".into(),
+            // Reported with more detail by the application.
+            Event::CalibrationStarted | Event::Calibration(_) => return None,
             Event::BufferUsed | Event::Meter { .. } => return None,
             Event::UnmappedMidi { bytes, len } => {
                 let b = &bytes[..len as usize];

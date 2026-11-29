@@ -11,7 +11,7 @@ use engine::{Command, Controller, Engine, EngineConfig};
 use crate::config::Config;
 
 /// Facts about the running audio session that the front-ends display.
-pub struct Session {
+pub struct AudioInfo {
     pub sample_rate: u32,
     pub buffer_size: u32,
     pub pad_names: [&'static str; PADS],
@@ -44,7 +44,7 @@ pub fn start(
 ) -> Result<(
     jack::AsyncClient<Notifications, impl jack::ProcessHandler>,
     Controller,
-    Session,
+    AudioInfo,
 )> {
     let (client, _status) =
         jack::Client::new(&cfg.jack.client_name, jack::ClientOptions::NO_START_SERVER).context(
@@ -107,25 +107,34 @@ pub fn start(
         connections.push("automatyczne łączenie portów wyłączone".into());
     }
 
-    let latency = match cfg.looper.latency_samples {
-        Some(l) => {
+    let ms = |l: u32| l as f64 * 1000.0 / sample_rate as f64;
+    let saved = crate::config::saved_latency(sample_rate, buffer_size);
+    let latency = match (cfg.looper.latency_samples, saved) {
+        (Some(l), _) => {
             connections.push(format!(
                 "opóźnienie nagrywania: {l} próbek (z konfiguracji)"
             ));
             l
         }
-        None => {
+        (None, Some(l)) => {
+            connections.push(format!(
+                "opóźnienie nagrywania: {l} próbek ({:.1} ms, z kalibracji)",
+                ms(l)
+            ));
+            l
+        }
+        (None, None) => {
             let l = round_trip_latency(active.as_client(), &hardware);
             connections.push(format!(
-                "opóźnienie nagrywania: {l} próbek ({:.1} ms, wg JACK)",
-                l as f64 * 1000.0 / sample_rate as f64
+                "opóźnienie nagrywania: {l} próbek ({:.1} ms, wg JACK - zalecana kalibracja)",
+                ms(l)
             ));
             l
         }
     };
     let _ = ctl.send(Command::SetLatency(latency));
 
-    let session = Session {
+    let session = AudioInfo {
         sample_rate,
         buffer_size,
         pad_names,

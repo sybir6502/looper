@@ -1,11 +1,12 @@
 //! Touch-friendly GUI: looper tracks, virtual pads and pedal, transport, volumes, input
-//! meters and an event log.
+//! meters, sessions, calibration, pad sample editing and an event log.
 //!
 //! Works as a virtual MIDI controller: on-screen pads (multi-touch), computer keyboard
 //! and a virtual pedal send the same commands as the hardware does. Everything shown is
 //! a mirror of events coming back from the engine, so hardware actions appear too.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -13,13 +14,15 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use engine::looper::{INPUTS, TRACKS, TrackAction, TrackInfo, TrackState};
+use engine::looper::{INPUTS, TRACKS, TrackAction, TrackState};
 use engine::midi::{PADS, PEDAL_BUTTONS};
-use engine::transport::BeatPos;
-use engine::{Command, Controller, Event, Param};
+use engine::padrec::PadRecState;
+use engine::{Command, Event, Param};
 
-use crate::audio::Session;
-use crate::events::{EventDescriber, state_name};
+use crate::audiofile;
+use crate::control::App;
+use crate::events::state_name;
+use crate::sessions;
 
 /// Pads 1-4 on the home row, 5-8 above them - the same 2×4 layout as the LPD8.
 const PAD_KEYS: [Key; PADS] = [
@@ -55,7 +58,9 @@ const PARAM_LABELS: [&str; 4] = [
 ];
 
 const PAD_IDLE: Color32 = Color32::from_rgb(48, 52, 60);
+const PAD_CUSTOM: Color32 = Color32::from_rgb(44, 56, 74);
 const PAD_HIT: Color32 = Color32::from_rgb(255, 150, 40);
+const PAD_EDIT: Color32 = Color32::from_rgb(120, 200, 255);
 const PEDAL_IDLE: Color32 = Color32::from_rgb(40, 56, 72);
 const PEDAL_DOWN: Color32 = Color32::from_rgb(70, 170, 255);
 const BEAT_OFF: Color32 = Color32::from_rgb(60, 60, 60);
@@ -75,18 +80,18 @@ fn state_color(state: TrackState) -> Color32 {
     }
 }
 
-pub fn run(ctl: Controller, session: Session, verbose: bool) -> Result<()> {
+pub fn run(app: App) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("looper")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([800.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
         "looper",
         options,
-        Box::new(move |_cc| Ok(Box::new(Gui::new(ctl, session, verbose)))),
+        Box::new(move |_cc| Ok(Box::new(Gui::new(app)))),
     )
     .map_err(|e| anyhow!("nie udało się uruchomić GUI: {e}"))
 }
@@ -98,28 +103,10 @@ enum Target {
 }
 
 struct Gui {
-    ctl: Controller,
-    session: Session,
-    describer: EventDescriber,
-    verbose: bool,
-
-    // Mirror of engine state, updated from events.
-    playing: bool,
-    bpm: f32,
-    metronome: bool,
-    beat: Option<(BeatPos, Instant)>,
-    pad_flash: [Option<(Instant, u8)>; PADS],
-    params: [f32; Param::ALL.len()],
-    pedal_down: [bool; PEDAL_BUTTONS],
-    tracks: [TrackInfo; TRACKS],
-    selected: usize,
-    /// Loop length in samples and bars, once the first loop is closed.
-    loop_info: Option<(u64, u32)>,
-    loop_phase: f32,
-    meters: [f32; INPUTS],
+    app: App,
     log: VecDeque<String>,
-    last_xruns: u64,
-    last_xrun_log: Option<Instant>,
+    pad_flash: [Option<(Instant, u8)>; PADS],
+    pedal_down: [bool; PEDAL_BUTTONS],
 
     // Hit-testing uses the rectangles laid out in the previous frame.
     pad_rects: [Rect; PADS],
@@ -128,61 +115,54 @@ struct Gui {
     pedal_touches: Vec<(egui::TouchId, usize)>,
     mouse_pedal: Option<usize>,
     key_pedal: [bool; PEDAL_BUTTONS],
+
+    /// Pad edit mode: touching a pad opens its editor.
+    edit_pads: bool,
+    pad_editor: Option<usize>,
+    sample_files: Vec<PathBuf>,
+    sessions_open: bool,
+    session_input: String,
+    session_list: Vec<String>,
+    calibration_open: bool,
 }
 
 impl Gui {
-    fn new(ctl: Controller, session: Session, verbose: bool) -> Self {
-        let mut log = VecDeque::new();
-        log.extend(session.connections.iter().cloned());
-        log.push_back(
-            "Klawiatura: A S D F / Q W E R = pady (Shift = mocniej), Enter = pedał 1, \
-             N = pedał 2, 1-8 = wybór ścieżki, Backspace = cofnij, Delete = wyczyść, \
-             Spacja = start/stop, M = metronom, +/- = tempo"
-                .into(),
-        );
-        log.push_back(
-            "Looper: pedał 1 nagrywa pierwszą pętlę (tap = start, tap = koniec - wyznacza tempo), \
-             potem dogrywa; przytrzymanie = cofnij, długie = wyczyść. Pedał 2: następna ścieżka, \
-             przytrzymanie = start/stop."
-                .into(),
-        );
-        Gui {
-            describer: EventDescriber::new(session.sample_rate, &session.pad_names),
-            playing: false,
-            bpm: session.bpm,
-            metronome: session.metronome,
-            beat: None,
+    fn new(app: App) -> Self {
+        let mut gui = Gui {
+            app,
+            log: VecDeque::new(),
             pad_flash: [None; PADS],
-            params: Param::ALL.map(Param::default_value),
             pedal_down: [false; PEDAL_BUTTONS],
-            tracks: [TrackInfo {
-                state: TrackState::Empty,
-                layers: 0,
-                muted: false,
-                input: 0,
-            }; TRACKS],
-            selected: 0,
-            loop_info: None,
-            loop_phase: -1.0,
-            meters: [0.0; INPUTS],
-            log,
-            last_xruns: 0,
-            last_xrun_log: None,
             pad_rects: [Rect::NOTHING; PADS],
             pedal_rects: [Rect::NOTHING; PEDAL_BUTTONS],
             pedal_touches: Vec::new(),
             mouse_pedal: None,
             key_pedal: [false; PEDAL_BUTTONS],
-            ctl,
-            session,
-            verbose,
-        }
+            edit_pads: false,
+            pad_editor: None,
+            sample_files: Vec::new(),
+            sessions_open: false,
+            session_input: String::new(),
+            session_list: Vec::new(),
+            calibration_open: false,
+        };
+        gui.push_log(
+            "Klawiatura: A S D F / Q W E R = pady (Shift = mocniej), Enter = pedał 1, \
+             N = pedał 2, 1-8 = wybór ścieżki, Backspace = cofnij, Delete = wyczyść, \
+             Spacja = start/stop, M = metronom, +/- = tempo"
+                .into(),
+        );
+        gui.push_log(
+            "Looper: pedał 1 nagrywa pierwszą pętlę (tap = start, tap = koniec - wyznacza tempo), \
+             potem dogrywa; przytrzymanie = cofnij, długie = wyczyść. Pedał 2: następna ścieżka, \
+             przytrzymanie = start/stop."
+                .into(),
+        );
+        gui
     }
 
     fn send(&mut self, cmd: Command) {
-        if self.ctl.send(cmd).is_err() {
-            self.push_log("! kolejka poleceń pełna".into());
-        }
+        self.app.send(cmd);
     }
 
     fn track_action(&mut self, track: usize, action: TrackAction) {
@@ -197,57 +177,19 @@ impl Gui {
     }
 
     fn poll_engine(&mut self) {
-        // Meters fall back smoothly between updates.
-        for m in &mut self.meters {
-            *m *= 0.85;
-        }
-        while let Some(ev) = self.ctl.poll() {
-            match ev {
-                Event::Playing(on) => {
-                    self.playing = on;
-                    if !on {
-                        self.beat = None;
-                    }
-                }
-                Event::Bpm(bpm) => self.bpm = bpm,
-                Event::Beat(b) => self.beat = Some((b, Instant::now())),
-                Event::Pad { pad, velocity } if pad < PADS => {
-                    self.pad_flash[pad] = Some((Instant::now(), velocity))
-                }
-                Event::Pedal {
-                    button, pressed, ..
-                } if button < PEDAL_BUTTONS => self.pedal_down[button] = pressed,
-                Event::Param(p, v) => {
-                    if let Some(i) = Param::ALL.iter().position(|&q| q == p) {
-                        self.params[i] = v;
-                    }
-                }
-                Event::Track { track, info } if track < TRACKS => self.tracks[track] = info,
-                Event::Selected(track) => self.selected = track,
-                Event::Loop { len, bars, .. } => self.loop_info = Some((len, bars)),
-                Event::LoopReset => self.loop_info = None,
-                Event::Meter { input, loop_phase } => {
-                    self.loop_phase = loop_phase;
-                    for (m, v) in self.meters.iter_mut().zip(input) {
-                        *m = m.max(v);
-                    }
-                }
-                _ => {}
+        self.app.mirror.decay_meters();
+        let (flash, pedal) = (&mut self.pad_flash, &mut self.pedal_down);
+        self.app.update(|ev| match *ev {
+            Event::Pad { pad, velocity } if pad < PADS => {
+                flash[pad] = Some((Instant::now(), velocity));
             }
-            if let Some(line) = self.describer.describe(&ev, self.verbose) {
-                self.push_log(line);
-            }
-        }
-        let x = self.session.xruns.load(Ordering::Relaxed);
-        // Logged at most once a second; the status bar always shows the total.
-        if x != self.last_xruns
-            && self
-                .last_xrun_log
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            self.last_xruns = x;
-            self.last_xrun_log = Some(Instant::now());
-            self.push_log(format!("! xrun (razem {x}) - rozważ większy bufor"));
+            Event::Pedal {
+                button, pressed, ..
+            } if button < PEDAL_BUTTONS => pedal[button] = pressed,
+            _ => {}
+        });
+        for line in self.app.take_log() {
+            self.push_log(line);
         }
     }
 
@@ -268,6 +210,9 @@ impl Gui {
             (Target::Pad(pad), rect) => {
                 let velocity = Self::velocity_at(rect, pos);
                 self.send(Command::TriggerPad { pad, velocity });
+                if self.edit_pads {
+                    self.open_pad_editor(pad);
+                }
                 None
             }
             (Target::Pedal(button), _) => {
@@ -277,12 +222,19 @@ impl Gui {
         }
     }
 
+    fn open_pad_editor(&mut self, pad: usize) {
+        if self.pad_editor.is_none() {
+            self.sample_files = audiofile::list_wavs(&self.app.samples_dir);
+        }
+        self.pad_editor = Some(pad);
+    }
+
     fn pedal(&mut self, button: usize, pressed: bool) {
         self.send(Command::Pedal { button, pressed });
     }
 
     fn toggle_play(&mut self) {
-        self.send(if self.playing {
+        self.send(if self.app.mirror.playing {
             Command::Stop
         } else {
             Command::Play
@@ -290,12 +242,12 @@ impl Gui {
     }
 
     fn set_metronome(&mut self, on: bool) {
-        self.metronome = on;
         self.send(Command::SetMetronome(on));
     }
 
     fn nudge_bpm(&mut self, delta: f32) {
-        self.send(Command::SetBpm((self.bpm + delta).clamp(20.0, 300.0)));
+        let bpm = (self.app.mirror.bpm + delta).clamp(20.0, 300.0);
+        self.send(Command::SetBpm(bpm));
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
@@ -305,6 +257,11 @@ impl Gui {
             .iter()
             .any(|e| matches!(e, egui::Event::Touch { .. }));
         let typing = ctx.egui_wants_keyboard_input();
+        // Pads and pedal live on the background layer; windows above them win.
+        let on_background = |pos: Pos2| {
+            ctx.layer_id_at(pos)
+                .is_none_or(|l| l.order == egui::Order::Background)
+        };
 
         for ev in events {
             match ev {
@@ -343,18 +300,19 @@ impl Gui {
                     if !pressed {
                         continue;
                     }
+                    let selected = self.app.mirror.selected;
                     match key {
                         Key::Space => self.toggle_play(),
-                        Key::M => self.set_metronome(!self.metronome),
+                        Key::M => self.set_metronome(!self.app.mirror.metronome),
                         Key::Plus | Key::Equals => self.nudge_bpm(1.0),
                         Key::Minus => self.nudge_bpm(-1.0),
-                        Key::Backspace => self.track_action(self.selected, TrackAction::Undo),
-                        Key::Delete => self.track_action(self.selected, TrackAction::Clear),
+                        Key::Backspace => self.track_action(selected, TrackAction::Undo),
+                        Key::Delete => self.track_action(selected, TrackAction::Clear),
                         _ => {}
                     }
                 }
                 egui::Event::Touch { id, phase, pos, .. } => match phase {
-                    egui::TouchPhase::Start => {
+                    egui::TouchPhase::Start if on_background(pos) => {
                         if let Some(button) = self.press(pos) {
                             self.pedal_touches.push((id, button));
                         }
@@ -365,7 +323,7 @@ impl Gui {
                             self.pedal(button, false);
                         }
                     }
-                    egui::TouchPhase::Move => {}
+                    _ => {}
                 },
                 egui::Event::PointerButton {
                     pos,
@@ -374,7 +332,9 @@ impl Gui {
                     ..
                 } if !had_touch => {
                     if pressed {
-                        self.mouse_pedal = self.press(pos);
+                        if on_background(pos) {
+                            self.mouse_pedal = self.press(pos);
+                        }
                     } else if let Some(button) = self.mouse_pedal.take() {
                         self.pedal(button, false);
                     }
@@ -388,36 +348,37 @@ impl Gui {
 
     fn transport_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            let label = if self.playing { "Stop" } else { "Start" };
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let m = &self.app.mirror;
+            let label = if m.playing { "Stop" } else { "Start" };
             let button = egui::Button::new(RichText::new(label).size(20.0));
-            if ui.add_sized([110.0, 44.0], button).clicked() {
+            if ui.add_sized([100.0, 44.0], button).clicked() {
                 self.toggle_play();
             }
 
-            let mut bpm = self.bpm;
+            let mut bpm = self.app.mirror.bpm;
             let drag = egui::DragValue::new(&mut bpm)
                 .range(20.0..=300.0)
                 .speed(0.2)
                 .fixed_decimals(1)
                 .suffix(" BPM");
             // The first loop sets the tempo; it stays fixed while loops exist.
-            let response = ui.add_enabled_ui(self.loop_info.is_none(), |ui| {
-                ui.add_sized([110.0, 32.0], drag)
+            let response = ui.add_enabled_ui(self.app.mirror.loop_info.is_none(), |ui| {
+                ui.add_sized([100.0, 32.0], drag)
             });
             if response.inner.changed() {
-                self.bpm = bpm;
                 self.send(Command::SetBpm(bpm));
             }
 
-            let mut metro = self.metronome;
+            let mut metro = self.app.mirror.metronome;
             if ui.checkbox(&mut metro, "Metronom").changed() {
                 self.set_metronome(metro);
             }
 
             self.beat_lamps(ui);
 
-            let bar = match (self.beat, self.loop_info) {
+            let m = &self.app.mirror;
+            let bar = match (m.beat, m.loop_info) {
                 (Some((b, _)), Some((_, bars))) => {
                     format!("takt {}/{bars}", b.bar % bars as u64 + 1)
                 }
@@ -426,27 +387,35 @@ impl Gui {
             };
             ui.label(RichText::new(bar).size(20.0).monospace());
 
-            if let Some((len, bars)) = self.loop_info {
+            if let Some((len, bars)) = m.loop_info {
                 ui.label(
                     RichText::new(format!(
                         "pętla {bars} takt(y) · {:.2} s",
-                        len as f64 / self.session.sample_rate as f64
+                        len as f64 / self.app.audio.sample_rate as f64
                     ))
-                    .size(16.0),
+                    .size(15.0),
                 );
             }
 
+            let session = self.app.session_name.as_deref().unwrap_or("bez nazwy");
+            if ui
+                .button(RichText::new(format!("Sesja: {session}")).size(15.0))
+                .clicked()
+            {
+                self.open_sessions();
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let s = &self.session;
-                let ms = |samples: u32| samples as f64 * 1000.0 / s.sample_rate as f64;
+                let a = &self.app.audio;
+                let ms = |samples: u32| samples as f64 * 1000.0 / a.sample_rate as f64;
                 ui.label(
                     RichText::new(format!(
                         "{} Hz · bufor {} ({:.1} ms) · opóźn. {:.1} ms · xrun {}",
-                        s.sample_rate,
-                        s.buffer_size,
-                        ms(s.buffer_size),
-                        ms(s.latency),
-                        s.xruns.load(Ordering::Relaxed)
+                        a.sample_rate,
+                        a.buffer_size,
+                        ms(a.buffer_size),
+                        ms(a.latency),
+                        a.xruns.load(Ordering::Relaxed)
                     ))
                     .weak(),
                 );
@@ -455,7 +424,7 @@ impl Gui {
     }
 
     fn beat_lamps(&self, ui: &mut egui::Ui) {
-        let n = self.session.beats_per_bar.max(1);
+        let n = self.app.audio.beats_per_bar.max(1);
         let d = 22.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(n as f32 * (d + 8.0), d), Sense::hover());
         for i in 0..n {
@@ -463,7 +432,7 @@ impl Gui {
                 rect.left() + d / 2.0 + i as f32 * (d + 8.0),
                 rect.center().y,
             );
-            let (current, fresh) = match self.beat {
+            let (current, fresh) = match self.app.mirror.beat {
                 Some((b, t)) => (b.beat == i, t.elapsed() < BEAT_FLASH),
                 None => (false, false),
             };
@@ -480,12 +449,12 @@ impl Gui {
     fn controls(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.heading("Wejścia");
-        for (i, level) in self.meters.iter().enumerate() {
+        for (i, level) in self.app.mirror.meters.iter().enumerate() {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 4.0, Color32::from_gray(35));
-            // Show level in dB from -60 to 0.
+            // Level in dB from -60 to 0.
             let db = 20.0 * level.max(1e-6).log10();
             let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
             let color = if *level >= 0.98 {
@@ -508,26 +477,26 @@ impl Gui {
             ui.add_space(4.0);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         ui.heading("Głośność");
         ui.spacing_mut().slider_width = ui.available_width();
         for (i, label) in PARAM_LABELS.iter().enumerate() {
             ui.label(*label);
-            let mut v = self.params[i];
+            let mut v = self.app.mirror.params[i];
             let slider = egui::Slider::new(&mut v, 0.0..=1.0).show_value(false);
-            if ui.add_sized([ui.available_width(), 24.0], slider).changed() {
-                self.params[i] = v;
+            if ui.add_sized([ui.available_width(), 22.0], slider).changed() {
+                self.app.mirror.params[i] = v;
                 self.send(Command::SetParam(Param::ALL[i], v));
             }
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         ui.heading("Pedał");
         const PEDAL_LABELS: [&str; PEDAL_BUTTONS] =
             ["1  nagraj / dogrywaj  (Enter)", "2  następna ścieżka  (N)"];
         for (b, label) in PEDAL_LABELS.iter().enumerate() {
             let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
             self.pedal_rects[b] = rect;
             let fill = if self.pedal_down[b] {
                 PEDAL_DOWN
@@ -540,18 +509,36 @@ impl Gui {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(16.0),
+                FontId::proportional(15.0),
                 Color32::WHITE,
             );
             ui.add_space(6.0);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        let full = [ui.available_width(), 32.0];
+        let edit_label = if self.edit_pads {
+            "Edycja padów: WŁ"
+        } else {
+            "Edytuj pady…"
+        };
         if ui
-            .add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new("Wyczyść wszystko"),
-            )
+            .add_sized(full, egui::Button::new(edit_label).selected(self.edit_pads))
+            .clicked()
+        {
+            self.edit_pads = !self.edit_pads;
+            if !self.edit_pads {
+                self.pad_editor = None;
+            }
+        }
+        if ui
+            .add_sized(full, egui::Button::new("Kalibracja opóźnienia…"))
+            .clicked()
+        {
+            self.calibration_open = true;
+        }
+        if ui
+            .add_sized(full, egui::Button::new("Wyczyść wszystko"))
             .clicked()
         {
             self.send(Command::ClearAll);
@@ -575,8 +562,9 @@ impl Gui {
     }
 
     fn track_tile(&mut self, ui: &mut egui::Ui, tr: usize, rect: Rect) {
-        let info = self.tracks[tr];
-        let selected = self.selected == tr;
+        let info = self.app.mirror.tracks[tr];
+        let selected = self.app.mirror.selected == tr;
+        let has_loop = self.app.mirror.loop_info.is_some();
 
         // Tapping the tile selects the track (buttons on top of it take precedence).
         let body = ui.interact(rect, ui.make_persistent_id(("track", tr)), Sense::click());
@@ -597,8 +585,7 @@ impl Gui {
         };
         painter.rect_stroke(rect, 10.0, border, StrokeKind::Inside);
 
-        let pad = 8.0;
-        let inner = rect.shrink(pad);
+        let inner = rect.shrink(8.0);
         let mut title = format!("{}  {}", tr + 1, state_name(info.state));
         if info.layers > 1 {
             title.push_str(&format!("  ×{}", info.layers));
@@ -610,14 +597,14 @@ impl Gui {
             inner.left_top(),
             Align2::LEFT_TOP,
             title,
-            FontId::proportional(17.0),
+            FontId::proportional(16.0),
             Color32::WHITE,
         );
 
         // Input selector in the top-right corner.
         let in_rect = Rect::from_min_size(
             inner.right_top() - Vec2::new(46.0, 0.0),
-            Vec2::new(46.0, 24.0),
+            Vec2::new(46.0, 22.0),
         );
         let in_label = format!("IN{}", info.input + 1);
         if ui
@@ -631,39 +618,38 @@ impl Gui {
             self.track_action(tr, TrackAction::SetInput(next));
         }
 
-        // Loop position.
-        let playing = matches!(info.state, TrackState::Playing | TrackState::Overdubbing);
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.bottom() - 40.0),
-            Pos2::new(inner.right(), inner.bottom() - 34.0),
+        // Layout from the bottom: buttons, volume, loop position; main action fills the rest.
+        let buttons_row = Rect::from_min_max(
+            Pos2::new(inner.left(), inner.bottom() - 26.0),
+            inner.right_bottom(),
         );
-        painter.rect_filled(bar_rect, 2.0, Color32::from_black_alpha(90));
-        if playing && self.loop_phase >= 0.0 {
-            let mut done = bar_rect;
-            done.set_width(bar_rect.width() * self.loop_phase);
-            painter.rect_filled(done, 2.0, Color32::from_white_alpha(170));
-        }
+        let volume_row = Rect::from_min_max(
+            Pos2::new(inner.left(), buttons_row.top() - 24.0),
+            Pos2::new(inner.right(), buttons_row.top() - 4.0),
+        );
+        let phase_row = Rect::from_min_max(
+            Pos2::new(inner.left(), volume_row.top() - 8.0),
+            Pos2::new(inner.right(), volume_row.top() - 3.0),
+        );
+        let main_rect = Rect::from_min_max(
+            Pos2::new(inner.left(), inner.top() + 26.0),
+            Pos2::new(
+                inner.right(),
+                (phase_row.top() - 6.0).max(inner.top() + 50.0),
+            ),
+        );
 
-        // Buttons.
         let main = match info.state {
             TrackState::Empty => "Nagraj",
             TrackState::Armed => "Anuluj",
-            TrackState::Recording if self.loop_info.is_none() => "Zamknij",
+            TrackState::Recording if !has_loop => "Zamknij pętlę",
             TrackState::Recording => "…",
             TrackState::Playing => "Dogrywaj",
-            TrackState::Overdubbing => "Koniec",
+            TrackState::Overdubbing => "Koniec dogrywki",
         };
-        // Main action: a large button in the middle of the tile.
-        let main_rect = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.top() + 30.0),
-            Pos2::new(
-                inner.right(),
-                (inner.bottom() - 46.0).max(inner.top() + 50.0),
-            ),
-        );
-        let main_enabled = info.state != TrackState::Recording || self.loop_info.is_none();
+        let main_enabled = info.state != TrackState::Recording || !has_loop;
         let main_button =
-            egui::Button::new(RichText::new(main).size(18.0)).fill(Color32::from_black_alpha(70));
+            egui::Button::new(RichText::new(main).size(17.0)).fill(Color32::from_black_alpha(70));
         if ui
             .put(main_rect, |ui: &mut egui::Ui| {
                 ui.add_enabled(main_enabled, main_button)
@@ -671,6 +657,29 @@ impl Gui {
             .clicked()
         {
             self.track_action(tr, TrackAction::Tap);
+        }
+
+        painter.rect_filled(phase_row, 2.0, Color32::from_black_alpha(90));
+        let playing = matches!(info.state, TrackState::Playing | TrackState::Overdubbing);
+        if playing && self.app.mirror.loop_phase >= 0.0 {
+            let mut done = phase_row;
+            done.set_width(phase_row.width() * self.app.mirror.loop_phase);
+            painter.rect_filled(done, 2.0, Color32::from_white_alpha(170));
+        }
+
+        let mut volume = info.volume;
+        let slider = egui::Slider::new(&mut volume, 0.0..=1.0)
+            .show_value(false)
+            .text("");
+        if ui
+            .put(volume_row, |ui: &mut egui::Ui| {
+                ui.spacing_mut().slider_width = volume_row.width();
+                ui.add(slider)
+            })
+            .changed()
+        {
+            self.app.mirror.tracks[tr].volume = volume;
+            self.track_action(tr, TrackAction::SetVolume(volume));
         }
 
         let buttons: [(&str, TrackAction, bool); 3] = [
@@ -682,16 +691,12 @@ impl Gui {
                 true,
             ),
         ];
-        let row = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.bottom() - 28.0),
-            inner.right_bottom(),
-        );
         let n = buttons.len() as f32;
-        let w = (row.width() - (n - 1.0) * 4.0) / n;
+        let w = (buttons_row.width() - (n - 1.0) * 4.0) / n;
         for (i, (label, action, enabled)) in buttons.into_iter().enumerate() {
             let r = Rect::from_min_size(
-                row.min + Vec2::new(i as f32 * (w + 4.0), 0.0),
-                Vec2::new(w, row.height()),
+                buttons_row.min + Vec2::new(i as f32 * (w + 4.0), 0.0),
+                Vec2::new(w, buttons_row.height()),
             );
             let button = egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate);
             if ui
@@ -710,6 +715,7 @@ impl Gui {
             (area.height() - gap) / 2.0,
         );
         let painter = ui.painter();
+        let recording = self.app.mirror.pad_record;
         for (pad, key_label) in PAD_KEY_LABELS.iter().enumerate() {
             // Bottom row: pads 1-4, top row: pads 5-8.
             let row = if pad < 4 { 1.0 } else { 0.0 };
@@ -724,14 +730,21 @@ impl Gui {
                     left.max(0.0) * (0.35 + 0.65 * vel as f32 / 127.0)
                 })
                 .unwrap_or(0.0);
-            painter.rect_filled(rect, 12.0, PAD_IDLE.lerp_to_gamma(PAD_HIT, glow));
-            painter.rect_stroke(
-                rect,
-                12.0,
-                Stroke::new(1.0, Color32::from_gray(90)),
-                StrokeKind::Inside,
-            );
-            let size = (cell.y * 0.3).clamp(16.0, 48.0);
+            let base = if self.app.pads.custom(pad).is_some() {
+                PAD_CUSTOM
+            } else {
+                PAD_IDLE
+            };
+            painter.rect_filled(rect, 12.0, base.lerp_to_gamma(PAD_HIT, glow));
+            let stroke = match recording {
+                Some((p, PadRecState::Recording)) if p == pad => Stroke::new(4.0, METER_CLIP),
+                Some((p, _)) if p == pad => Stroke::new(4.0, METER_HOT),
+                _ if self.pad_editor == Some(pad) => Stroke::new(3.0, PAD_EDIT),
+                _ if self.edit_pads => Stroke::new(1.5, PAD_EDIT.gamma_multiply(0.6)),
+                _ => Stroke::new(1.0, Color32::from_gray(90)),
+            };
+            painter.rect_stroke(rect, 12.0, stroke, StrokeKind::Inside);
+            let size = (cell.y * 0.3).clamp(16.0, 46.0);
             painter.text(
                 rect.center() - Vec2::new(0.0, size * 0.35),
                 Align2::CENTER_CENTER,
@@ -742,8 +755,8 @@ impl Gui {
             painter.text(
                 rect.center() + Vec2::new(0.0, size * 0.55),
                 Align2::CENTER_CENTER,
-                self.session.pad_names[pad],
-                FontId::proportional((size * 0.45).max(13.0)),
+                self.app.pads.name(pad),
+                FontId::proportional((size * 0.42).max(13.0)),
                 Color32::from_gray(210),
             );
             painter.text(
@@ -766,6 +779,238 @@ impl Gui {
                 }
             });
     }
+
+    // ---------------------------------------------------------------- windows
+
+    fn open_sessions(&mut self) {
+        self.session_list = self.app.sessions.list();
+        if self.session_input.is_empty() {
+            self.session_input = self
+                .app
+                .session_name
+                .clone()
+                .unwrap_or_else(sessions::default_name);
+        }
+        self.sessions_open = true;
+    }
+
+    fn sessions_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.sessions_open;
+        egui::Window::new("Sesje")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(format!("Katalog: {}", self.app.sessions.dir().display()));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.session_input)
+                            .hint_text("nazwa sesji")
+                            .desired_width(220.0),
+                    );
+                    let busy = self.app.sessions.busy();
+                    if ui.add_enabled(!busy, egui::Button::new("Zapisz")).clicked() {
+                        let name = self.session_input.clone();
+                        self.app.save_session(&name);
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Zapisuje pętle (z warstwami), sample padów, głośności i tempo. \
+                         Nagrania w toku są pomijane.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Zapisane sesje");
+                    if ui.small_button("Odśwież").clicked() {
+                        self.session_list = self.app.sessions.list();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if self.session_list.is_empty() {
+                            ui.label("brak");
+                        }
+                        let mut load = None;
+                        for name in &self.session_list {
+                            ui.horizontal(|ui| {
+                                if ui.button("Wczytaj").clicked() {
+                                    load = Some(name.clone());
+                                }
+                                ui.label(name);
+                            });
+                        }
+                        if let Some(name) = load {
+                            self.session_input = name.clone();
+                            self.app.load_session(&name);
+                        }
+                    });
+            });
+        self.sessions_open = open;
+        // Refresh the list after a save finished.
+        if self.sessions_open
+            && self
+                .app
+                .session_name
+                .as_ref()
+                .is_some_and(|n| !self.session_list.contains(n))
+            && !self.app.sessions.busy()
+        {
+            self.session_list = self.app.sessions.list();
+        }
+    }
+
+    fn calibration_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.calibration_open;
+        egui::Window::new("Kalibracja opóźnienia")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Mierzy, o ile nagranie spóźnia się względem tego, co słychać, \
+                     żeby pętle trafiały w rytm.",
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    "1. Połącz kablem wyjście OUT L (lub słuchawkowe) z wejściem IN 1 albo IN 2.",
+                );
+                ui.label(
+                    "2. Gałkę wejścia ustaw nisko, Direct Monitor na PLAYBACK, ścisz odsłuch.",
+                );
+                ui.label("3. Naciśnij Start - program wyśle 6 cichych impulsów (ok. 2,5 s).");
+                ui.add_space(6.0);
+                let a = &self.app.audio;
+                ui.label(format!(
+                    "Obecnie: {} próbek ({:.1} ms) przy {} Hz i buforze {}.",
+                    a.latency,
+                    a.latency as f64 * 1000.0 / a.sample_rate as f64,
+                    a.sample_rate,
+                    a.buffer_size
+                ));
+                ui.add_space(6.0);
+                let calibrating = self.app.mirror.calibrating;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!calibrating, egui::Button::new("Start"))
+                        .clicked()
+                    {
+                        self.app.calibrate();
+                    }
+                    if calibrating {
+                        ui.spinner();
+                        ui.label("mierzę…");
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Wynik pojawi się w logu i zostanie zapamiętany dla tej częstotliwości \
+                         i rozmiaru bufora.",
+                    )
+                    .weak(),
+                );
+            });
+        self.calibration_open = open;
+    }
+
+    fn pad_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(pad) = self.pad_editor else {
+            return;
+        };
+        let mut open = true;
+        let title = format!("Pad {}: {}", pad + 1, self.app.pads.name(pad));
+        egui::Window::new(title)
+            .id(egui::Id::unique("pad-editor"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label("Dotknij innego pada, aby go edytować. Pad gra przy dotknięciu.");
+                ui.separator();
+                ui.strong("Nagraj z wejścia");
+                let recording = self.app.mirror.pad_record;
+                ui.horizontal(|ui| match recording {
+                    Some((p, state)) if p == pad => {
+                        let label = if state == PadRecState::Recording {
+                            "nagrywam…"
+                        } else {
+                            "czekam na dźwięk…"
+                        };
+                        ui.spinner();
+                        ui.label(label);
+                        if ui.button("Stop").clicked() {
+                            self.app.stop_pad_recording();
+                        }
+                    }
+                    _ => {
+                        for input in 0..INPUTS as u8 {
+                            if ui.button(format!("Nagraj z IN{}", input + 1)).clicked() {
+                                self.app.record_pad(pad, input);
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Nagrywanie startuje samo, gdy pojawi się dźwięk, i kończy się po 1,5 s \
+                         ciszy (maks. 10 s). Cisza na końcu jest obcinana.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Plik WAV");
+                    if ui.small_button("Odśwież").clicked() {
+                        self.sample_files = audiofile::list_wavs(&self.app.samples_dir);
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("z katalogu {}", self.app.samples_dir.display())).weak(),
+                );
+                let mut chosen = None;
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if self.sample_files.is_empty() {
+                            ui.label("brak plików - skopiuj WAV-y do katalogu sampli");
+                        }
+                        for path in &self.sample_files {
+                            let label = path
+                                .strip_prefix(&self.app.samples_dir)
+                                .unwrap_or(path)
+                                .display()
+                                .to_string();
+                            if ui
+                                .add_sized([ui.available_width(), 26.0], egui::Button::new(label))
+                                .clicked()
+                            {
+                                chosen = Some(path.clone());
+                            }
+                        }
+                    });
+                if let Some(path) = chosen {
+                    self.app.load_pad_file(pad, &path);
+                    self.send(Command::TriggerPad {
+                        pad,
+                        velocity: KEY_VELOCITY,
+                    });
+                }
+                ui.separator();
+                if ui.button("Przywróć dźwięk wbudowany").clicked() {
+                    self.app.reset_pad(pad);
+                }
+            });
+        if !open {
+            self.pad_editor = None;
+        }
+    }
 }
 
 impl eframe::App for Gui {
@@ -781,20 +1026,24 @@ impl eframe::App for Gui {
         });
         egui::Panel::bottom("log")
             .resizable(true)
-            .default_size(130.0)
+            .default_size(120.0)
             .show(ui, |ui| self.log_view(ui));
         egui::Panel::right("controls")
             .default_size(240.0)
             .show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             let area = ui.available_rect_before_wrap();
-            let split = area.top() + area.height() * 0.5;
+            let split = area.top() + area.height() * 0.52;
             let tracks = Rect::from_min_max(area.min, Pos2::new(area.right(), split - 6.0));
             let pads = Rect::from_min_max(Pos2::new(area.left(), split + 6.0), area.max);
             self.tracks_view(ui, tracks);
             self.pads_view(ui, pads);
             ui.allocate_rect(area, Sense::hover());
         });
+
+        self.sessions_window(&ctx);
+        self.calibration_window(&ctx);
+        self.pad_editor_window(&ctx);
 
         // Keep animating and draining engine events even without input.
         ctx.request_repaint_after(Duration::from_millis(16));

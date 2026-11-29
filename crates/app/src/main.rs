@@ -2,10 +2,15 @@
 //! (default) or a text console (`--headless`).
 
 mod audio;
+mod audiofile;
 mod config;
 mod console;
+mod control;
 mod events;
 mod gui;
+mod pads;
+mod sessions;
+mod state;
 
 use std::path::PathBuf;
 
@@ -64,10 +69,11 @@ fn main() -> Result<()> {
         let _ = ctl.send(Command::Play);
     }
 
+    let mut app = control::App::new(ctl, session, &cfg, args.verbose);
     if args.headless {
-        console::run(&mut ctl, &session, args.duration, args.verbose);
+        console::run(&mut app, args.duration);
     } else {
-        gui::run(ctl, session, args.verbose)?;
+        gui::run(app)?;
     }
 
     // Dropping the client stops audio and closes the JACK connection.

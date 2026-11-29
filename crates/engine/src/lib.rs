@@ -8,16 +8,23 @@
 //! no I/O, no panics on bad input. Anything that needs memory is prepared outside and
 //! handed over; anything to be freed goes back through the garbage queue.
 
+pub mod calibration;
 pub mod drums;
 pub mod kit;
 pub mod looper;
 pub mod midi;
+pub mod padrec;
 pub mod transport;
 
+use calibration::{CalibrationResult, Calibrator};
 use drums::DrumMachine;
 use kit::Kit;
-use looper::{INPUTS, Looper, LooperConfig, POOL_TARGET, Request, TrackAction, TrackInfo};
+use looper::{
+    ExportJob, INPUTS, Looper, LooperConfig, POOL_TARGET, Request, SessionData, TrackAction,
+    TrackInfo,
+};
 use midi::{Action, MidiMap, MidiMessage};
+use padrec::{PadRecState, PadRecorder};
 use rtrb::{Consumer, Producer, RingBuffer};
 use transport::{BeatPos, Metronome, Transport};
 
@@ -27,6 +34,24 @@ static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 const QUEUE_CAPACITY: usize = 1024;
 const GARBAGE_CAPACITY: usize = 256;
+/// Samples of loop audio copied per block when exporting a session.
+const EXPORT_CHUNK: usize = 32_768;
+
+/// Owned data the engine hands back to the control side.
+pub enum Returned {
+    /// No longer needed: free it.
+    Buffer(Box<[f32]>),
+    /// A finished session export.
+    Export(Box<ExportJob>),
+    /// The emptied session after loading: free it.
+    Session(Box<SessionData>),
+    /// A raw pad recording; `len` samples are valid.
+    PadRecording {
+        pad: usize,
+        data: Box<[f32]>,
+        len: usize,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Param {
@@ -82,6 +107,20 @@ pub enum Command {
     SetLatency(u32),
     /// A zeroed buffer for the looper's pool (sent by [`Controller`] automatically).
     ProvideBuffer(Box<[f32]>),
+    /// Measure the round-trip latency (needs a cable from an output to an input).
+    Calibrate,
+    /// Copy all loop layers listed in the job; it comes back via [`Controller::take_export`].
+    Export(Box<ExportJob>),
+    LoadSession(Box<SessionData>),
+    /// New sample data for a pad (mono, engine sample rate).
+    SetPadSample {
+        pad: usize,
+        data: Box<[f32]>,
+    },
+    /// Arm recording a pad from an input (starts on sound); `None` stops/cancels.
+    RecordPad(Option<(usize, u8)>),
+    /// A fresh buffer for the pad recorder (sent by [`Controller`] automatically).
+    ProvidePadBuffer(Box<[f32]>),
 }
 
 /// Notifications from the engine. `clock` is the engine's running sample counter,
@@ -127,6 +166,15 @@ pub enum Event {
         loop_phase: f32,
     },
     Warning(&'static str),
+    Metronome(bool),
+    CalibrationStarted,
+    Calibration(CalibrationResult),
+    PadRecord {
+        pad: usize,
+        state: PadRecState,
+    },
+    /// An export or load request could not be served.
+    SessionBusy,
 }
 
 pub struct EngineConfig {
@@ -143,8 +191,10 @@ pub struct EngineConfig {
 pub struct Controller {
     commands: Producer<Command>,
     events: Consumer<Event>,
-    garbage: Consumer<Box<[f32]>>,
+    returned: Consumer<Returned>,
     loop_len: Option<usize>,
+    export: Option<Box<ExportJob>>,
+    pad_recordings: Vec<(usize, Vec<f32>)>,
 }
 
 impl Controller {
@@ -155,9 +205,30 @@ impl Controller {
             .map_err(|rtrb::PushError::Full(c)| c)
     }
 
+    /// A finished session export, if one arrived.
+    pub fn take_export(&mut self) -> Option<Box<ExportJob>> {
+        self.export.take()
+    }
+
+    /// Finished pad recordings (pad, raw samples), oldest first.
+    pub fn take_pad_recordings(&mut self) -> Vec<(usize, Vec<f32>)> {
+        std::mem::take(&mut self.pad_recordings)
+    }
+
     pub fn poll(&mut self) -> Option<Event> {
-        // Buffers the engine no longer needs are freed here, off the audio thread.
-        while self.garbage.pop().is_ok() {}
+        // Data handed back by the engine is used or freed here, off the audio thread.
+        while let Ok(item) = self.returned.pop() {
+            match item {
+                Returned::Buffer(_) | Returned::Session(_) => {}
+                Returned::Export(job) => self.export = Some(job),
+                Returned::PadRecording { pad, data, len } => {
+                    self.pad_recordings
+                        .push((pad, data[..len.min(data.len())].to_vec()));
+                    // Reuse the buffer for the next recording.
+                    let _ = self.send(Command::ProvidePadBuffer(data));
+                }
+            }
+        }
         let ev = self.events.pop().ok()?;
         match ev {
             Event::Loop { len, .. } => {
@@ -215,6 +286,9 @@ pub struct Engine {
     metronome: Metronome,
     drums: DrumMachine,
     looper: Looper,
+    calibrator: Calibrator,
+    pad_recorder: PadRecorder,
+    export: Option<Box<ExportJob>>,
     midi_map: MidiMap,
     gains: [Smoothed; Param::ALL.len()],
     clock: u64,
@@ -235,6 +309,9 @@ impl Engine {
             metronome: Metronome::new(sr),
             drums: DrumMachine::new(Kit::synthesized(sr), sr),
             looper: Looper::new(sr, &cfg.looper, garbage_tx),
+            calibrator: Calibrator::new(sr),
+            pad_recorder: PadRecorder::new(sr),
+            export: None,
             midi_map: cfg.midi_map,
             gains: Param::ALL.map(|p| Smoothed::new(knob_to_gain(p.default_value()), sr)),
             clock: 0,
@@ -244,8 +321,10 @@ impl Engine {
         let controller = Controller {
             commands: cmd_tx,
             events: ev_rx,
-            garbage: garbage_rx,
+            returned: garbage_rx,
             loop_len: None,
+            export: None,
+            pad_recordings: Vec::new(),
         };
         (engine, controller)
     }
@@ -273,6 +352,13 @@ impl Engine {
             == Request::ToggleTransport
         {
             self.toggle_transport();
+        }
+        if let Some(mut job) = self.export.take() {
+            if self.looper.export_chunk(&mut job, EXPORT_CHUNK) {
+                self.looper.give_back(Returned::Export(job));
+            } else {
+                self.export = Some(job);
+            }
         }
 
         let n = out_l.len().min(out_r.len());
@@ -309,11 +395,35 @@ impl Engine {
             self.looper.write_input(t, x);
             self.looper.update(t, &mut self.transport, &mut self.events);
 
+            let pad = self.pad_recorder.pad();
+            let looper = &self.looper;
+            let (rec_state, recorded) = self
+                .pad_recorder
+                .tick(t, x, |input, c| looper.history(input, c, t));
+            if let (Some(state), Some(pad)) = (rec_state, pad) {
+                self.emit(Event::PadRecord { pad, state });
+            }
+            if let Some(f) = recorded {
+                self.looper.give_back(Returned::PadRecording {
+                    pad: f.pad,
+                    data: f.data,
+                    len: f.len,
+                });
+            }
+
+            let calibrating = self.calibrator.running();
+            let (pulse, calibrated) = self.calibrator.tick(t, x);
+            if let Some(result) = calibrated {
+                self.emit(Event::Calibration(result));
+            }
+
             let [master, drums, metro, loops] = &mut self.gains;
             let s = self.drums.next_sample() * drums.next()
                 + self.metronome.next_sample() * metro.next()
                 + self.looper.output(t, self.transport.playing()) * loops.next();
             let s = s * master.next();
+            // While calibrating only the test pulses are heard.
+            let s = if calibrating { pulse } else { s };
             *l = s;
             *r = s;
             self.clock += 1;
@@ -351,7 +461,10 @@ impl Engine {
                 self.transport.set_bpm(bpm, self.clock);
                 self.emit(Event::Bpm(self.transport.bpm()));
             }
-            Command::SetMetronome(on) => self.metronome.enabled = on,
+            Command::SetMetronome(on) => {
+                self.metronome.enabled = on;
+                self.emit(Event::Metronome(on));
+            }
             Command::SetParam(p, v) => self.set_param(p, v),
             Command::TriggerPad { pad, velocity } => self.trigger_pad(pad, velocity),
             Command::Pedal { button, pressed } => self.pedal(button, pressed),
@@ -366,6 +479,64 @@ impl Engine {
             Command::ClearAll => self.looper.clear_all(&mut self.transport, &mut self.events),
             Command::SetLatency(samples) => self.looper.set_latency(samples),
             Command::ProvideBuffer(buf) => self.looper.provide_buffer(buf),
+            Command::Calibrate => {
+                if !self.calibrator.running() {
+                    self.calibrator.start(self.clock);
+                    self.emit(Event::CalibrationStarted);
+                }
+            }
+            Command::Export(mut job) => {
+                if self.export.is_some() {
+                    job.complete = false;
+                    self.looper.give_back(Returned::Export(job));
+                    self.emit(Event::SessionBusy);
+                } else {
+                    self.export = Some(job);
+                }
+            }
+            Command::LoadSession(data) => {
+                if let Some(mut job) = self.export.take() {
+                    job.complete = false;
+                    self.looper.give_back(Returned::Export(job));
+                }
+                self.looper
+                    .load(data, &mut self.transport, &mut self.events);
+            }
+            Command::SetPadSample { pad, data } => {
+                let old = self.drums.replace_sample(pad, data);
+                self.looper.give_back(Returned::Buffer(old));
+            }
+            Command::RecordPad(request) => {
+                let previous = self.pad_recorder.pad();
+                if let Some(f) = self.pad_recorder.stop() {
+                    self.looper.give_back(Returned::PadRecording {
+                        pad: f.pad,
+                        data: f.data,
+                        len: f.len,
+                    });
+                }
+                if let Some(pad) = previous {
+                    self.emit(Event::PadRecord {
+                        pad,
+                        state: PadRecState::Idle,
+                    });
+                }
+                if let Some((pad, input)) = request {
+                    if pad < midi::PADS && self.pad_recorder.arm(pad, input as usize) {
+                        self.emit(Event::PadRecord {
+                            pad,
+                            state: PadRecState::Waiting,
+                        });
+                    } else {
+                        self.emit(Event::Warning("nie można teraz nagrywać pada"));
+                    }
+                }
+            }
+            Command::ProvidePadBuffer(buf) => {
+                if let Some(rejected) = self.pad_recorder.provide_buffer(buf) {
+                    self.looper.give_back(Returned::Buffer(rejected));
+                }
+            }
         }
     }
 
@@ -393,6 +564,14 @@ impl Engine {
             Action::PedalDown(button) => self.pedal(button, true),
             Action::PedalUp(button) => self.pedal(button, false),
             Action::Param(p, v) => self.set_param(p, v),
+            Action::TrackVolume(track, v) => self.looper.track_action(
+                track,
+                TrackAction::SetVolume(v),
+                self.clock,
+                &mut self.transport,
+                &mut self.events,
+            ),
+            Action::SelectTrack(track) => self.looper.select_track(track, &mut self.events),
             Action::Ignored => {}
             Action::Unmapped => {
                 let mut b = [0u8; 3];

@@ -13,9 +13,9 @@
 
 use rtrb::{Producer, PushError};
 
-use crate::Event;
 use crate::midi::PEDAL_BUTTONS;
 use crate::transport::Transport;
+use crate::{Event, Returned};
 
 pub const TRACKS: usize = 8;
 pub const INPUTS: usize = 2;
@@ -61,7 +61,7 @@ pub enum TrackState {
     Overdubbing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackInfo {
     pub state: TrackState,
     /// Base recording plus overdubs.
@@ -69,9 +69,11 @@ pub struct TrackInfo {
     pub muted: bool,
     /// 0-based input channel.
     pub input: u8,
+    /// Knob position 0..=1.
+    pub volume: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrackAction {
     /// The main looper action: record / close / overdub on / overdub off.
     Tap,
@@ -79,6 +81,57 @@ pub enum TrackAction {
     Clear,
     ToggleMute,
     SetInput(u8),
+    /// Knob position 0..=1.
+    SetVolume(f32),
+}
+
+/// A copy of loop audio for saving a session, filled by the engine in small chunks so the
+/// audio thread never copies a whole loop at once. Sent with [`crate::Command::Export`] and
+/// returned through the controller when done.
+#[derive(Debug)]
+pub struct ExportJob {
+    pub items: Vec<ExportItem>,
+    /// False if a layer disappeared (e.g. undone) while copying.
+    pub complete: bool,
+    next: usize,
+    offset: usize,
+}
+
+#[derive(Debug)]
+pub struct ExportItem {
+    pub track: usize,
+    pub layer: usize,
+    /// Pre-allocated with the loop length.
+    pub data: Box<[f32]>,
+}
+
+impl ExportJob {
+    pub fn new(items: Vec<ExportItem>) -> Self {
+        ExportJob {
+            items,
+            complete: true,
+            next: 0,
+            offset: 0,
+        }
+    }
+}
+
+/// Loops of a saved session, handed to the engine as a whole.
+#[derive(Debug)]
+pub struct SessionData {
+    pub loop_len: u64,
+    pub bars: u32,
+    pub samples_per_beat: f64,
+    pub tracks: Vec<TrackData>,
+}
+
+#[derive(Debug)]
+pub struct TrackData {
+    pub input: u8,
+    pub muted: bool,
+    pub volume: f32,
+    /// Each exactly `loop_len` samples.
+    pub layers: Vec<Box<[f32]>>,
 }
 
 /// What the looper asks the engine to do on its behalf.
@@ -106,6 +159,9 @@ struct Track {
     state: TrackState,
     input: usize,
     muted: bool,
+    volume: f32,
+    /// Smoothed linear gain following `volume`.
+    gain: f32,
     layers: Vec<Layer>,
     /// Two slots: a new recording may start while the previous one is still finishing
     /// its latency tail.
@@ -121,6 +177,8 @@ impl Track {
             state: TrackState::Empty,
             input: 0,
             muted: false,
+            volume: 1.0,
+            gain: 1.0,
             layers: Vec::with_capacity(MAX_LAYERS),
             gates: [None; 2],
             rec_start: 0,
@@ -178,7 +236,8 @@ pub struct Looper {
     /// Track recording the first loop while its length is still open.
     first_track: Option<usize>,
     pool: Vec<Box<[f32]>>,
-    garbage: Producer<Box<[f32]>>,
+    garbage: Producer<Returned>,
+    gain_coeff: f32,
     history: [Box<[f32]>; INPUTS],
     sample_rate: u32,
     latency: u64,
@@ -190,6 +249,15 @@ pub struct Looper {
     meter_peak: [f32; INPUTS],
     meter_count: u32,
     meter_period: u32,
+}
+
+/// Hands owned data back to the control side, which frees or uses it. Freeing here would
+/// deallocate on the audio thread; if the control side is not collecting, leaking is the
+/// lesser evil.
+pub(crate) fn give_back(queue: &mut Producer<Returned>, item: Returned) {
+    if let Err(PushError::Full(item)) = queue.push(item) {
+        std::mem::forget(item);
+    }
 }
 
 fn push(ev: &mut Producer<Event>, e: Event) {
@@ -219,7 +287,7 @@ pub fn guess_bars(len: u64, sample_rate: u32, beats_per_bar: u32) -> u32 {
 
 impl Looper {
     /// Allocates everything the looper needs; call outside the audio thread.
-    pub fn new(sample_rate: u32, cfg: &LooperConfig, garbage: Producer<Box<[f32]>>) -> Self {
+    pub fn new(sample_rate: u32, cfg: &LooperConfig, garbage: Producer<Returned>) -> Self {
         let first_len = (cfg.max_loop_seconds.max(1.0) * sample_rate as f32) as usize;
         let history_len = (HISTORY_SECONDS * sample_rate as f32) as usize;
         Looper {
@@ -231,6 +299,7 @@ impl Looper {
             first_track: None,
             pool: Vec::with_capacity(POOL_CAPACITY),
             garbage,
+            gain_coeff: 1.0 - (-1.0 / (0.01 * sample_rate as f32)).exp(),
             history: std::array::from_fn(|_| vec![0.0; history_len].into_boxed_slice()),
             sample_rate,
             latency: 0,
@@ -265,6 +334,7 @@ impl Looper {
             layers: t.layers.len() as u8,
             muted: t.muted,
             input: t.input as u8,
+            volume: t.volume,
         }
     }
 
@@ -283,12 +353,13 @@ impl Looper {
         );
     }
 
+    /// Hands owned data back to the control side (shared queue for the whole engine).
+    pub fn give_back(&mut self, item: Returned) {
+        give_back(&mut self.garbage, item);
+    }
+
     fn discard(&mut self, buf: Box<[f32]>) {
-        // Freeing here would deallocate on the audio thread; if the control side is not
-        // collecting garbage, leaking is the lesser evil.
-        if let Err(PushError::Full(buf)) = self.garbage.push(buf) {
-            std::mem::forget(buf);
-        }
+        give_back(&mut self.garbage, Returned::Buffer(buf));
     }
 
     fn release_layer(&mut self, layer: Layer) {
@@ -404,20 +475,24 @@ impl Looper {
 
     /// Mixed playback of all audible tracks at output time `t`.
     #[inline]
-    pub fn output(&self, t: u64, playing: bool) -> f32 {
+    pub fn output(&mut self, t: u64, playing: bool) -> f32 {
         let (Some(len), true) = (self.loop_len, playing) else {
             return 0.0;
         };
         let p = (t as i64 - self.loop_origin as i64).rem_euclid(len as i64) as usize;
         let mut out = 0.0;
-        for track in &self.tracks {
+        for track in &mut self.tracks {
+            let target = track.volume * track.volume;
+            track.gain += (target - track.gain) * self.gain_coeff;
             if track.muted || !matches!(track.state, TrackState::Playing | TrackState::Overdubbing)
             {
                 continue;
             }
+            let mut sum = 0.0;
             for layer in &track.layers {
-                out += layer.buf.get(p).copied().unwrap_or(0.0);
+                sum += layer.buf.get(p).copied().unwrap_or(0.0);
             }
+            out += sum * track.gain;
         }
         out
     }
@@ -768,6 +843,10 @@ impl Looper {
                 self.emit_track(tr, ev);
             }
             TrackAction::SetInput(_) => {}
+            TrackAction::SetVolume(v) => {
+                self.tracks[tr].volume = v.clamp(0.0, 1.0);
+                self.emit_track(tr, ev);
+            }
         }
     }
 
@@ -790,6 +869,122 @@ impl Looper {
                 _ => {}
             }
         }
+    }
+
+    /// Input captured at clock `t`, if still in the history (about the last second).
+    pub fn history(&self, input: usize, t: u64, now: u64) -> Option<f32> {
+        let h = self.history[0].len() as u64;
+        (input < INPUTS && t <= now && now - t < h).then(|| self.history[input][(t % h) as usize])
+    }
+
+    // ---------------------------------------------------------------- sessions
+
+    /// Copies up to `budget` samples of loop audio into the job. Returns true when done.
+    pub fn export_chunk(&self, job: &mut ExportJob, mut budget: usize) -> bool {
+        while budget > 0 && job.next < job.items.len() {
+            let item = &mut job.items[job.next];
+            let Some(layer) = self
+                .tracks
+                .get(item.track)
+                .and_then(|t| t.layers.get(item.layer))
+            else {
+                job.complete = false;
+                job.next += 1;
+                job.offset = 0;
+                continue;
+            };
+            let end = item.data.len().min(layer.buf.len());
+            let n = budget.min(end.saturating_sub(job.offset));
+            item.data[job.offset..job.offset + n]
+                .copy_from_slice(&layer.buf[job.offset..job.offset + n]);
+            job.offset += n;
+            budget -= n;
+            if job.offset >= end {
+                job.next += 1;
+                job.offset = 0;
+            }
+        }
+        job.next >= job.items.len()
+    }
+
+    /// Replaces everything with a saved session. The transport is left stopped on the
+    /// session's grid; the emptied `data` is handed back for freeing.
+    pub fn load(
+        &mut self,
+        mut data: Box<SessionData>,
+        transport: &mut Transport,
+        ev: &mut Producer<Event>,
+    ) {
+        transport.stop();
+        for tr in 0..TRACKS {
+            if self.tracks[tr].state != TrackState::Empty {
+                self.cancel_recording(tr, ev);
+            }
+        }
+        while let Some(buf) = self.pool.pop() {
+            self.discard(buf);
+        }
+        self.loop_len = (data.loop_len > 0).then_some(data.loop_len);
+        self.loop_origin = 0;
+        self.first_track = None;
+        if self.loop_len.is_some() {
+            transport.set_beat_len(data.samples_per_beat);
+        }
+        for (tr, saved) in data.tracks.iter_mut().enumerate() {
+            if tr >= TRACKS {
+                // More tracks than this build has: their buffers go back for freeing.
+                for buf in saved.layers.drain(..) {
+                    self.discard(buf);
+                }
+                continue;
+            }
+            let track = &mut self.tracks[tr];
+            track.input = (saved.input as usize).min(INPUTS - 1);
+            track.muted = saved.muted;
+            track.volume = saved.volume.clamp(0.0, 1.0);
+            track.gain = track.volume * track.volume;
+            let mut extra = None;
+            for buf in saved.layers.drain(..) {
+                if self.loop_len == Some(buf.len() as u64) && track.layers.len() < MAX_LAYERS {
+                    track.layers.push(Layer { buf, first: false });
+                } else {
+                    extra = Some(buf);
+                    break;
+                }
+            }
+            if let Some(buf) = extra {
+                self.discard(buf);
+                for buf in saved.layers.drain(..) {
+                    self.discard(buf);
+                }
+            }
+            let track = &mut self.tracks[tr];
+            track.state = if track.layers.is_empty() {
+                TrackState::Empty
+            } else {
+                TrackState::Playing
+            };
+            self.emit_track(tr, ev);
+        }
+        if let Some(len) = self.loop_len {
+            push(
+                ev,
+                Event::Loop {
+                    len,
+                    bars: data.bars.max(1),
+                    bpm: transport.bpm(),
+                },
+            );
+            push(ev, Event::Bpm(transport.bpm()));
+        } else {
+            push(ev, Event::LoopReset);
+        }
+        push(ev, Event::Playing(false));
+        let next = (0..TRACKS)
+            .find(|&i| self.tracks[i].state == TrackState::Empty)
+            .unwrap_or(0);
+        self.select(next, ev);
+        give_back(&mut self.garbage, Returned::Session(data));
     }
 
     // ---------------------------------------------------------------- pedal

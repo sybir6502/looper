@@ -40,6 +40,16 @@ impl DrumMachine {
         &self.kit
     }
 
+    /// Installs new sample data on a pad and returns the old data (or the rejected new
+    /// data for an invalid pad), to be freed elsewhere. Voices still playing the pad stop
+    /// where the new data ends.
+    pub fn replace_sample(&mut self, pad: usize, data: Box<[f32]>) -> Box<[f32]> {
+        match self.kit.samples.get_mut(pad) {
+            Some(sample) => std::mem::replace(&mut sample.data, data),
+            None => data,
+        }
+    }
+
     pub fn trigger(&mut self, pad: usize, velocity: u8) {
         if pad >= self.kit.samples.len() || velocity == 0 {
             return;

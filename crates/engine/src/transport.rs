@@ -91,6 +91,13 @@ impl Transport {
         self.resync(now);
     }
 
+    /// Sets the beat length without starting (used when loading a session).
+    pub fn set_beat_len(&mut self, samples_per_beat: f64) {
+        if samples_per_beat > 0.0 {
+            self.samples_per_beat = samples_per_beat;
+        }
+    }
+
     pub fn stop(&mut self) {
         self.playing = false;
     }
