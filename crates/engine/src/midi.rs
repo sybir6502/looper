@@ -88,6 +88,7 @@ impl Default for MidiMap {
         knob_params[0] = Some(Param::MasterVolume);
         knob_params[1] = Some(Param::DrumVolume);
         knob_params[2] = Some(Param::MetronomeVolume);
+        knob_params[3] = Some(Param::LoopVolume);
         MidiMap {
             drum_channel: 0,
             pad_notes: [36, 37, 38, 39, 40, 41, 42, 43],

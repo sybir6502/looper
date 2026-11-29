@@ -39,31 +39,64 @@ samym callbacku, z dokładnością do próbki (blok jest dzielony w miejscach zd
 
 | Crate | Rola | Stan |
 |---|---|---|
-| `crates/engine` (`looper-engine`) | silnik czasu rzeczywistego, bez zależności od JACK | transport, metronom, perkusja, mapowanie MIDI |
+| `crates/engine` (`looper-engine`) | silnik czasu rzeczywistego, bez zależności od JACK | transport, metronom, perkusja, looper, mapowanie MIDI |
 | `crates/app` (`looper`) | klient JACK, konfiguracja, GUI (egui) i konsola `--headless` | działa |
 | `midi-map`, `fx`, `analysis`, `model` | wydzielane, gdy urosną | planowane |
 
 ## Protokół
 
 - `Command` (→ silnik): `Play`, `Stop`, `SetBpm`, `SetMetronome`, `SetParam`, `TriggerPad`,
-  `Pedal` (wirtualny pedał z GUI - silnik traktuje go jak sprzętowy);
-  później akcje ścieżek, `ReplaceLoop { at: NextLoopBoundary }`, podmiana kitu i mapy MIDI.
+  `Pedal` (wirtualny pedał z GUI - silnik traktuje go jak sprzętowy), `Track { track, action }`
+  (`Tap`, `Undo`, `Clear`, `ToggleMute`, `SetInput`), `SelectTrack`, `ClearAll`, `SetLatency`,
+  `ProvideBuffer`; później `ReplaceLoop { at: NextLoopBoundary }`, podmiana kitu i mapy MIDI.
 - `Event` (silnik →): `Beat`, `Pad`, `Pedal { clock }`, `Param`, `Bpm`, `Playing`,
-  `UnmappedMidi`; później stany ścieżek, `TempoDetected`, `LoopRecorded` (przekazanie bufora).
-- `clock` to licznik próbek silnika, niezależny od transportu - służy do mierzenia gestów
-  pedału i momentu zamknięcia pierwszej pętli.
+  `UnmappedMidi`, `Track { info }`, `Selected`, `Loop { len, bars, bpm }`, `LoopReset`,
+  `BufferUsed`, `Meter { input, loop_phase }`, `Warning`.
+- `clock` to licznik próbek silnika (czas wyjścia), niezależny od transportu.
+- `Controller::poll` sam dba o bufory loopera: po `Loop` wysyła pulę wyzerowanych buforów
+  o długości pętli, po `BufferUsed` dosyła następny i zwalnia bufory zwrócone kolejką „garbage”.
 
-## Looper (planowany)
+## Looper
 
-Stany ścieżki: `Empty → Recording → Playing ⇄ Overdubbing`, `Muted`, undo warstw, clear.
+Moduł `crates/engine/src/looper.rs`. 8 ścieżek, do 8 warstw na ścieżkę (nagranie + overdub).
 
-- Akcje są *oczekujące* i wykonywane na granicy taktu/pętli (poza zamknięciem pierwszej pętli).
-- Pierwsza pętla: długość L z dokładnością do próbki; liczba taktów zgadywana tak, by tempo
-  wypadło w 70-150 BPM (4/4, preferowane 1/2/4/8 taktów), z korektą ×2/÷2.
-- Nagrywanie wsteczne: wejście stale trafia do bufora pierścieniowego, więc spóźnione
-  wciśnięcie i przedtakt nie gubią materiału.
-- Bufory nagrań alokowane z góry (pula); overdub jako osobne warstwy (darmowe undo).
-- Kompensacja opóźnienia z kalibracji pętlą zwrotną; przenikanie 2-5 ms na granicach pętli.
+Stany ścieżki: `Empty → Armed → Recording → Playing ⇄ Overdubbing`, plus mute, undo, clear.
+
+- **Pierwsza pętla wyznacza tempo.** Tap: start (od razu), tap: koniec - długość z dokładnością
+  do próbki. Liczba taktów zgadywana tak, by tempo wypadło w 70-150 BPM (4/4, preferowane
+  1/2/4/8/16 taktów); siatka transportu dostaje dokładnie `pętla / liczba miar`.
+  Jeśli metronom już gra, początek i koniec pierwszej pętli są kwantowane do taktów.
+- **Kolejne ścieżki** mają długość pętli: nagranie czeka na najbliższy takt (`Armed`), trwa
+  jedną pętlę i samo przechodzi w odtwarzanie. Zaznaczenie przeskakuje na następną pustą ścieżkę.
+- **Spóźnione wciśnięcie** (do `late_start_ms` = 150 ms po „raz”) nagrywa od początku taktu;
+  brakujący fragment pochodzi z 1-sekundowej historii wejścia.
+- **Overdub** zaczyna się i kończy natychmiast (bez kwantyzacji), każda dogrywka to osobna
+  warstwa - undo usuwa ostatnią.
+- **Tempo jest zablokowane**, dopóki istnieje pętla; wyczyszczenie wszystkich ścieżek wraca do
+  stanu początkowego (następna pętla wyznaczy tempo od nowa).
+- **Stop** porzuca niedokończone nagrania i zamyka dogrywki; **Start** gra pętle od początku.
+
+**Model czasu.** Zegar silnika to czas wyjścia. Dźwięk złapany w chwili `t` muzyk zagrał
+w `t - latency`, więc okna nagrywania („gate”) są w czasie muzyka i porównywane z
+`t - latency`; nagrywanie trwa jeszcze `latency` próbek po przejściu ścieżki w odtwarzanie.
+Opóźnienie na razie z JACK (`capture` + `playback` portów sprzętowych) lub z konfiguracji;
+kalibracja pętlą zwrotną - do zrobienia.
+
+**Pamięć.** Pierwsza pętla nagrywa się do jednego dużego bufora (`max_loop_seconds`)
+zaalokowanego na starcie. Pozostałe warstwy biorą bufory z puli dostarczanej przez
+`Controller`; usuwane warstwy wracają kolejką do zwolnienia poza wątkiem audio. Testy silnika
+uruchamiają `process` wewnątrz `assert_no_alloc`, więc każda alokacja lub zwolnienie pamięci
+w wątku audio przerywa testy.
+
+**Pedał** (gesty rozpoznaje silnik, akcje dzieją się w chwili wciśnięcia):
+
+| Przycisk | Tap | Przytrzymanie (800 ms) | Długie (2 s) |
+|---|---|---|---|
+| 1 | nagraj / zamknij pętlę / dogrywaj / koniec dogrywki | cofnij warstwę (lub anuluj nagranie) | wyczyść ścieżkę |
+| 2 | następna ścieżka | start / stop transportu | - |
+
+Do zrobienia: pętle 2×/4× dłuższe od bazowej, korekta liczby taktów (×2/÷2), przenikanie
+na granicach pętli, kalibracja opóźnienia, monitoring programowy z efektami.
 
 ## Funkcje studyjne (planowane)
 
@@ -76,9 +109,10 @@ Efekty: najpierw proste wbudowane, potem hosting LV2 (m.in. x42-autotune na żyw
 1. ✅ Klient JACK, transport, metronom.
 2. ✅ Perkusja z LPD8: velocity, choke group hi-hatu, dokładność co do próbki. Odczyt pedału.
 3. Sekwencer: nagrywanie z padów do patternu, kwantyzacja, swing.
-4. Looper audio: wejścia, pierwsza pętla = tempo, overdub, auto-advance, kompensacja opóźnienia.
-5. UI live (egui) - ✅ wersja wstępna: wirtualne pady i pedał (dotyk, klawiatura), transport,
-   głośności, log MIDI. Do zrobienia: widok ścieżek loopera, MIDI learn.
+4. ✅ Looper audio: wejścia, pierwsza pętla = tempo, overdub warstwami, undo, auto-advance,
+   kompensacja opóźnienia (z JACK), spóźnione wciśnięcie. Do zrobienia: kalibracja, pętle 2×/4×.
+5. UI live (egui) - ✅ wersja wstępna: ścieżki loopera, wirtualne pady i pedał (dotyk,
+   klawiatura), transport, głośności, wskaźniki wejść, log. Do zrobienia: przebiegi, MIDI learn.
 6. Zapis/odczyt projektu i scen.
 7. Efekty, potem LV2.
 8. Autotune, harmonie, warp „po fakcie”.

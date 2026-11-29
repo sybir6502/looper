@@ -1279,6 +1279,7 @@ dependencies = [
 name = "looper-engine"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "rtrb",
 ]
 

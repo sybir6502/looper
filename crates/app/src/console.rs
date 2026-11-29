@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use engine::looper::{INPUTS, TRACKS, TrackAction};
 use engine::{Command, Controller};
 
 use crate::audio::Session;
@@ -56,7 +57,8 @@ pub fn run(ctl: &mut Controller, session: &Session, duration: Option<f64>, verbo
 
 fn print_help(pad_names: &[&str]) {
     println!(
-        "\nKomendy: play | stop | bpm <n> | metro on|off | pad <1-8> [vel] | pedal | help | quit\n\
+        "\nKomendy: play | stop | bpm <n> | metro on|off | pad <1-8> [vel] | help | quit\n\
+         Looper:  pedal [1|2] | tap <ścieżka> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2> | sel <ś>\n\
          Pady: {}\n",
         pad_names
             .iter()
@@ -100,18 +102,48 @@ fn handle_line(ctl: &mut Controller, line: &str, pad_names: &[&str]) -> bool {
             }
         }
         // Press and release in one go (a tap).
-        (Some("pedal"), ..) => vec![
-            Command::Pedal {
-                button: 0,
-                pressed: true,
-            },
-            Command::Pedal {
-                button: 0,
-                pressed: false,
-            },
-        ],
+        (Some("pedal"), b, _) => {
+            let button = match b.map(str::parse::<usize>) {
+                None => 0,
+                Some(Ok(b @ 1..=2)) => b - 1,
+                _ => return complain(line),
+            };
+            vec![
+                Command::Pedal {
+                    button,
+                    pressed: true,
+                },
+                Command::Pedal {
+                    button,
+                    pressed: false,
+                },
+            ]
+        }
+        (Some("clear"), Some("all"), _) => vec![Command::ClearAll],
+        (Some(cmd @ ("tap" | "undo" | "clear" | "mute" | "sel" | "in")), Some(t), arg) => {
+            let Some(track) = t.parse::<usize>().ok().filter(|t| (1..=TRACKS).contains(t)) else {
+                return complain(line);
+            };
+            let track = track - 1;
+            let action = match (cmd, arg.map(str::parse::<u8>)) {
+                ("sel", _) => return send(ctl, vec![Command::SelectTrack(track)]),
+                ("tap", _) => TrackAction::Tap,
+                ("undo", _) => TrackAction::Undo,
+                ("clear", _) => TrackAction::Clear,
+                ("mute", _) => TrackAction::ToggleMute,
+                ("in", Some(Ok(i))) if (1..=INPUTS as u8).contains(&i) => {
+                    TrackAction::SetInput(i - 1)
+                }
+                _ => return complain(line),
+            };
+            vec![Command::Track { track, action }]
+        }
         _ => return complain(line),
     };
+    send(ctl, cmds)
+}
+
+fn send(ctl: &mut Controller, cmds: Vec<Command>) -> bool {
     for cmd in cmds {
         if ctl.send(cmd).is_err() {
             println!("! kolejka poleceń pełna");

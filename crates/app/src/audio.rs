@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use engine::looper::INPUTS;
 use engine::midi::PADS;
-use engine::{Controller, Engine, EngineConfig};
+use engine::{Command, Controller, Engine, EngineConfig};
 
 use crate::config::Config;
 
@@ -18,6 +19,8 @@ pub struct Session {
     pub beats_per_bar: u32,
     pub metronome: bool,
     pub xruns: Arc<AtomicU64>,
+    /// Round-trip latency compensated when recording, in samples.
+    pub latency: u32,
     /// Human-readable results of automatic port connection.
     pub connections: Vec<String>,
 }
@@ -56,25 +59,30 @@ pub fn start(
     let buffer_size = client.buffer_size();
 
     let midi_in = client.register_port("midi_in", jack::MidiIn::default())?;
+    let in_1 = client.register_port("in_1", jack::AudioIn::default())?;
+    let in_2 = client.register_port("in_2", jack::AudioIn::default())?;
+    let own_in = [in_1.name()?, in_2.name()?];
     let mut out_l = client.register_port("out_l", jack::AudioOut::default())?;
     let mut out_r = client.register_port("out_r", jack::AudioOut::default())?;
     let own_midi = midi_in.name()?;
     let own_out = [out_l.name()?, out_r.name()?];
 
-    let (mut engine, ctl) = Engine::new(EngineConfig {
+    let (mut engine, mut ctl) = Engine::new(EngineConfig {
         sample_rate,
         bpm,
         beats_per_bar: cfg.transport.beats_per_bar,
         midi_map: cfg.midi.to_map()?,
+        looper: cfg.looper.to_engine(),
     });
     let pad_names = engine.pad_names();
 
     let process = jack::contrib::ClosureProcessHandler::new(
         move |_: &jack::Client, ps: &jack::ProcessScope| {
             let midi = midi_in.iter(ps).map(|m| (m.time, m.bytes));
+            let inputs = [in_1.as_slice(ps), in_2.as_slice(ps)];
             let l = out_l.as_mut_slice(ps);
             let r = out_r.as_mut_slice(ps);
-            assert_no_alloc::assert_no_alloc(|| engine.process(midi, l, r));
+            assert_no_alloc::assert_no_alloc(|| engine.process(midi, inputs, l, r));
             jack::Control::Continue
         },
     );
@@ -86,11 +94,36 @@ pub fn start(
         process,
     )?;
 
-    let connections = if connect && cfg.jack.auto_connect {
-        connect_ports(active.as_client(), cfg, &own_midi, &own_out)
-    } else {
-        vec!["automatyczne łączenie portów wyłączone".into()]
+    let own = OwnPorts {
+        midi: own_midi,
+        inputs: own_in,
+        outputs: own_out,
     };
+    let mut connections = Vec::new();
+    let mut hardware = (None, None);
+    if connect && cfg.jack.auto_connect {
+        hardware = connect_ports(active.as_client(), cfg, &own, &mut connections);
+    } else {
+        connections.push("automatyczne łączenie portów wyłączone".into());
+    }
+
+    let latency = match cfg.looper.latency_samples {
+        Some(l) => {
+            connections.push(format!(
+                "opóźnienie nagrywania: {l} próbek (z konfiguracji)"
+            ));
+            l
+        }
+        None => {
+            let l = round_trip_latency(active.as_client(), &hardware);
+            connections.push(format!(
+                "opóźnienie nagrywania: {l} próbek ({:.1} ms, wg JACK)",
+                l as f64 * 1000.0 / sample_rate as f64
+            ));
+            l
+        }
+    };
+    let _ = ctl.send(Command::SetLatency(latency));
 
     let session = Session {
         sample_rate,
@@ -100,36 +133,52 @@ pub fn start(
         beats_per_bar: cfg.transport.beats_per_bar,
         metronome: cfg.transport.metronome,
         xruns,
+        latency,
         connections,
     };
     Ok((active, ctl, session))
 }
 
+struct OwnPorts {
+    midi: String,
+    inputs: [String; INPUTS],
+    outputs: [String; 2],
+}
+
+/// Connects hardware ports to ours. Returns the first hardware capture and playback port
+/// used, for latency measurement.
 fn connect_ports(
     client: &jack::Client,
     cfg: &Config,
-    own_midi: &str,
-    own_out: &[String; 2],
-) -> Vec<String> {
+    own: &OwnPorts,
+    report: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
     let matches = |name: &str, pat: &str| name.to_lowercase().contains(&pat.to_lowercase());
-    let mut report = Vec::new();
+    let physical = |flag: jack::PortFlags, pattern: &str| -> Vec<String> {
+        client
+            .ports(None, Some("audio"), flag | jack::PortFlags::IS_PHYSICAL)
+            .into_iter()
+            .filter(|p| pattern.is_empty() || matches(p, pattern))
+            .take(2)
+            .collect()
+    };
 
     // Audio outputs.
-    let playback: Vec<String> = client
-        .ports(
-            None,
-            Some("audio"),
-            jack::PortFlags::IS_INPUT | jack::PortFlags::IS_PHYSICAL,
-        )
-        .into_iter()
-        .filter(|p| cfg.jack.playback.is_empty() || matches(p, &cfg.jack.playback))
-        .take(2)
-        .collect();
+    let playback = physical(jack::PortFlags::IS_INPUT, &cfg.jack.playback);
     if playback.is_empty() {
         report
             .push("! brak pasujących portów wyjściowych audio - podłącz ręcznie (qpwgraph)".into());
     }
-    for (src, dst) in own_out.iter().zip(playback.iter().cycle()) {
+    for (src, dst) in own.outputs.iter().zip(playback.iter().cycle()) {
+        report.push(connect(client, src, dst));
+    }
+
+    // Audio inputs: IN 1 -> in_1, IN 2 -> in_2.
+    let capture = physical(jack::PortFlags::IS_OUTPUT, &cfg.jack.capture);
+    if capture.is_empty() {
+        report.push("! brak pasujących wejść audio - nagrywanie nie usłyszy instrumentów".into());
+    }
+    for (src, dst) in capture.iter().zip(own.inputs.iter()) {
         report.push(connect(client, src, dst));
     }
 
@@ -151,9 +200,22 @@ fn connect_ports(
         report.push("! nie znaleziono źródeł MIDI (LPD8, pedał) - sprawdź podłączenie".into());
     }
     for src in sources {
-        report.push(connect(client, &src, own_midi));
+        report.push(connect(client, &src, &own.midi));
     }
-    report
+    (capture.into_iter().next(), playback.into_iter().next())
+}
+
+/// Hardware capture latency + playback latency as reported by JACK. A loopback
+/// calibration (planned) will measure it exactly; the USB part is usually underreported.
+fn round_trip_latency(client: &jack::Client, hardware: &(Option<String>, Option<String>)) -> u32 {
+    let latency = |name: &Option<String>, kind: jack::LatencyType| {
+        name.as_deref()
+            .and_then(|n| client.port_by_name(n))
+            .and_then(|p| p.get_latency_range(kind).ok())
+            .map_or(0, |(_, max)| max)
+    };
+    latency(&hardware.0, jack::LatencyType::Capture)
+        + latency(&hardware.1, jack::LatencyType::Playback)
 }
 
 fn connect(client: &jack::Client, src: &str, dst: &str) -> String {

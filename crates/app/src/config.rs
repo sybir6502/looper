@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use engine::looper::LooperConfig;
 use engine::midi::{KNOBS, MidiMap, PADS, PEDAL_BUTTONS};
 use serde::Deserialize;
 
@@ -13,6 +14,7 @@ pub struct Config {
     pub transport: TransportConfig,
     pub jack: JackConfig,
     pub midi: MidiConfig,
+    pub looper: LooperSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +43,9 @@ pub struct JackConfig {
     /// Case-insensitive substring of the playback ports to use (e.g. "UMC202HD").
     /// Empty: the first two physical playback ports.
     pub playback: String,
+    /// Case-insensitive substring of the capture ports to record from (e.g. "UMC202HD").
+    /// Empty: the first two physical capture ports.
+    pub capture: String,
     /// Case-insensitive substrings of MIDI source ports to connect (e.g. ["LPD8", "Pedal"]).
     /// Empty: all physical MIDI sources.
     pub midi_inputs: Vec<String>,
@@ -52,7 +57,46 @@ impl Default for JackConfig {
             client_name: "looper".into(),
             auto_connect: true,
             playback: String::new(),
+            capture: String::new(),
             midi_inputs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LooperSection {
+    pub max_loop_seconds: f32,
+    pub late_start_ms: f32,
+    pub hold_ms: f32,
+    pub clear_hold_ms: f32,
+    pub min_loop_ms: f32,
+    /// Round-trip latency to compensate; default: as reported by JACK.
+    pub latency_samples: Option<u32>,
+}
+
+impl Default for LooperSection {
+    fn default() -> Self {
+        let d = LooperConfig::default();
+        LooperSection {
+            max_loop_seconds: d.max_loop_seconds,
+            late_start_ms: d.late_start_ms,
+            hold_ms: d.hold_ms,
+            clear_hold_ms: d.clear_hold_ms,
+            min_loop_ms: d.min_loop_ms,
+            latency_samples: None,
+        }
+    }
+}
+
+impl LooperSection {
+    pub fn to_engine(&self) -> LooperConfig {
+        LooperConfig {
+            max_loop_seconds: self.max_loop_seconds,
+            late_start_ms: self.late_start_ms,
+            hold_ms: self.hold_ms,
+            clear_hold_ms: self.clear_hold_ms,
+            min_loop_ms: self.min_loop_ms,
         }
     }
 }

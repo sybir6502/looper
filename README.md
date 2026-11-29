@@ -4,8 +4,8 @@ Sampler, sekwencer i looper do grania na żywo - Rust, Linux, PipeWire/JACK.
 Perkusja z kontrolera MIDI (AKAI LPD8 MK2), pętle sterowane pedałem MIDI,
 nagrywanie basu i wokali, a „po fakcie” autotune, harmonie i dociąganie do siatki.
 
-Status: **prototyp** - transport, metronom, perkusja z padów (LPD8, ekran dotykowy, klawiatura),
-odczyt pedału, GUI.
+Status: **prototyp** - looper (8 ścieżek, pierwsza pętla wyznacza tempo, overdub, undo),
+perkusja z padów (LPD8, ekran dotykowy, klawiatura), pedał MIDI, metronom, GUI.
 Szczegóły: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Uruchomienie
@@ -31,14 +31,30 @@ Działa też jako wirtualny kontroler na ekranie dotykowym: pady w układzie LPD
 | `Spacja` | start / stop |
 | `M` | metronom |
 | `+` / `-` | tempo ±1 BPM |
-| `Enter` | pedał 1 (przytrzymanie działa) |
+| `Enter` | pedał 1: nagraj / dogrywaj (przytrzymanie = cofnij, długie = wyczyść) |
+| `N` | pedał 2: następna ścieżka (przytrzymanie = start/stop) |
+| `1`-`8` | wybór ścieżki |
+| `Backspace` / `Delete` | cofnij warstwę / wyczyść wybraną ścieżkę |
+
+### Looper w skrócie
+
+1. Wybierz wejście ścieżki (`IN1` bas, `IN2` mikrofon - przycisk w rogu kafelka).
+2. Pedał 1 (lub `Enter`): start nagrywania, pedał 1 ponownie: koniec - ta pętla wyznacza
+   tempo i rusza metronom. Zaznaczenie przechodzi na następną pustą ścieżkę.
+3. Pedał 1 na kolejnej ścieżce: nagranie zaczyna się od najbliższego taktu i trwa jedną pętlę.
+4. Pedał 1 na grającej ścieżce: dogrywka (overdub) do następnego wciśnięcia.
+
+Bez prawdziwego wejścia możesz nagrać np. metronom lub pady, jeśli podłączysz wyjście
+programu do jego wejścia w qpwgraph. Słyszenie siebie podczas nagrywania zapewnia gałka
+Direct Monitor w UMC202HD.
 
 Pady i pedał z GUI mają kilka ms większe opóźnienie niż MIDI - do testów wystarczy,
 do grania lepszy jest LPD8.
 
 ### Konsola (`--headless`)
 
-Komendy: `play`, `stop`, `bpm 100`, `metro on|off`, `pad 1 [vel]`, `pedal`, `help`, `quit`.
+Komendy: `play`, `stop`, `bpm 100`, `metro on|off`, `pad 1 [vel]`, `pedal [1|2]`,
+`tap <ś>`, `undo <ś>`, `clear <ś>|all`, `mute <ś>`, `in <ś> <1|2>`, `sel <ś>`, `help`, `quit`.
 
 ## Testy
 

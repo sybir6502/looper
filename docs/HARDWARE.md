@@ -7,7 +7,7 @@ Cztery programy kontrolera = cztery warstwy, rozróżniane po **kanale MIDI**
 
 | Program | Kanał | Pady | Gałki |
 |---|---|---|---|
-| 1 Perkusja | 1 | 8 brzmień zestawu | K1 master, K2 perkusja, K3 metronom, reszta wolna |
+| 1 Perkusja | 1 | 8 brzmień zestawu | K1 master, K2 perkusja, K3 metronom, K4 pętle, reszta wolna |
 | 2 Ścieżki | 2 | wybór / mute ścieżek 1-8 | głośności ścieżek |
 | 3 Sample | 3 | one-shoty i frazy | głośności, filtry |
 | 4 Efekty | 4 | włącz/wyłącz efekty | parametry efektów |
@@ -30,8 +30,10 @@ UMC202HD nie ma portów MIDI, więc pedał musi być **USB MIDI class-compliant*
 | Wciśnięcie | Note On, velocity 127 |
 | Puszczenie | Note Off (lub Note On z velocity 0) - **obowiązkowe** |
 
-- Gesty (tap, podwójny tap, przytrzymanie = undo, długie = clear) rozpoznaje program
-  na podstawie czasów wciśnięcia i puszczenia; pedał wysyła tylko surowe zdarzenia.
+- Gesty rozpoznaje program na podstawie czasów wciśnięcia i puszczenia; pedał wysyła
+  tylko surowe zdarzenia. Przycisk 1: tap = nagraj/zamknij/dogrywaj, przytrzymanie 0,8 s =
+  cofnij warstwę, 2 s = wyczyść ścieżkę. Przycisk 2: tap = następna ścieżka, przytrzymanie =
+  start/stop. Progi w `looper.toml` (`[looper]`).
 - **Debounce bez opóźnienia**: wyślij komunikat na pierwszym zboczu, potem ignoruj
   przełącznik przez 20-30 ms. Moment wciśnięcia zamyka pierwszą pętlę i wyznacza tempo.
 - Prototyp wypisuje `pedał 1 ▼` / `pedał 1 ▲ (trzymany N ms)` - wygodne do testów firmware'u.

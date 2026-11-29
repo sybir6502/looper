@@ -1,7 +1,18 @@
 //! Turning engine events into human-readable log lines (shared by console and GUI).
 
 use engine::Event;
+use engine::looper::TrackState;
 use engine::midi::PEDAL_BUTTONS;
+
+pub fn state_name(state: TrackState) -> &'static str {
+    match state {
+        TrackState::Empty => "pusta",
+        TrackState::Armed => "czeka na takt",
+        TrackState::Recording => "nagrywa",
+        TrackState::Playing => "gra",
+        TrackState::Overdubbing => "dogrywa",
+    }
+}
 
 pub struct EventDescriber {
     sample_rate: u32,
@@ -51,6 +62,22 @@ impl EventDescriber {
             Event::Param(p, v) => format!("{p:?} = {:.0}%", v * 100.0),
             Event::Bpm(bpm) => format!("tempo {bpm:.1} BPM"),
             Event::Playing(on) => (if on { "▶ start" } else { "■ stop" }).to_string(),
+            Event::Track { track, info } => format!(
+                "ścieżka {}: {} (IN{}, warstwy {}{})",
+                track + 1,
+                state_name(info.state),
+                info.input + 1,
+                info.layers,
+                if info.muted { ", wyciszona" } else { "" }
+            ),
+            Event::Selected(track) => format!("wybrana ścieżka {}", track + 1),
+            Event::Loop { len, bars, bpm } => format!(
+                "pętla: {bars} takt(y), {:.2} s → {bpm:.1} BPM",
+                len as f64 / self.sample_rate as f64
+            ),
+            Event::LoopReset => "wyczyszczono wszystko - następna pętla wyznaczy tempo".into(),
+            Event::Warning(w) => format!("! {w}"),
+            Event::BufferUsed | Event::Meter { .. } => return None,
             Event::UnmappedMidi { bytes, len } => {
                 let b = &bytes[..len as usize];
                 let ch = b.first().map(|s| (s & 0x0F) + 1).unwrap_or(0);

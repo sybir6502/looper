@@ -10,6 +10,7 @@ metronome = true
 client_name = "looper"
 auto_connect = true
 playback = "UMC202HD"           # fragment nazwy portów wyjściowych; "" = pierwsze dwa fizyczne
+capture = "UMC202HD"            # fragment nazwy portów wejściowych (IN 1, IN 2)
 midi_inputs = ["LPD8", "Pedal"] # fragmenty nazw źródeł MIDI; [] = wszystkie sprzętowe
 
 [midi]
@@ -17,8 +18,16 @@ midi_inputs = ["LPD8", "Pedal"] # fragmenty nazw źródeł MIDI; [] = wszystkie 
 # faktycznie wysyła Twój egzemplarz - nieznane komunikaty program wypisuje na konsoli.
 drum_channel = 1
 pad_notes = [36, 37, 38, 39, 40, 41, 42, 43]
-knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # K1 master, K2 perkusja, K3 metronom
+knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # K1 master, K2 perkusja, K3 metronom, K4 pętle
 
 # Pedał: Note On (vel 127) przy wciśnięciu, Note Off przy puszczeniu.
 pedal_channel = 16
 pedal_notes = [60, 62]   # przycisk główny, następna ścieżka
+
+[looper]
+max_loop_seconds = 60.0   # najdłuższa pierwsza pętla
+late_start_ms = 150.0     # wciśnięcie do tylu ms po „raz” nagrywa od początku taktu
+hold_ms = 800.0           # pedał 1 przytrzymany: cofnij warstwę; pedał 2: start/stop
+clear_hold_ms = 2000.0    # pedał 1 przytrzymany dłużej: wyczyść ścieżkę
+min_loop_ms = 300.0
+# latency_samples = 300   # opóźnienie wejście→wyjście; domyślnie z JACK
