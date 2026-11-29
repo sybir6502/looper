@@ -62,7 +62,14 @@ fn main() -> Result<()> {
 
     let (client, _status) =
         jack::Client::new(&cfg.jack.client_name, jack::ClientOptions::NO_START_SERVER)
-            .context("cannot connect to JACK/PipeWire - is the audio server running?")?;
+            .context(
+                "nie można połączyć się z serwerem JACK/PipeWire.\n\
+                 Najczęściej program ładuje libjack z jackd2 zamiast z PipeWire. Spróbuj:\n  \
+                 pw-jack looper ...        (pakiet pipewire-jack)\n\
+                 albo na stałe (Debian/Ubuntu):\n  \
+                 sudo cp /usr/share/doc/pipewire/examples/ld.so.conf.d/pipewire-jack-*.conf /etc/ld.so.conf.d/ && sudo ldconfig\n\
+                 Szczegóły: docs/HARDWARE.md, sekcja Linux",
+            )?;
     let sample_rate = client.sample_rate();
     println!(
         "JACK: {} Hz, bufor {} próbek ({:.2} ms)",

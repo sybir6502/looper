@@ -49,8 +49,21 @@ Class-compliant (`snd-usb-audio`), 2 wejścia / 2 wyjścia.
 
 ## Linux
 
+Pakiety do budowania i uruchamiania:
+
+| Dystrybucja | Polecenie |
+|---|---|
+| Debian / Ubuntu | `sudo apt install pipewire-jack qpwgraph libjack-jackd2-dev` |
+| Fedora | `sudo dnf install pipewire-jack-audio-connection-kit-devel qpwgraph` |
+| Arch | `sudo pacman -S pipewire-jack qpwgraph` |
+
+**Błąd `SERVER_FAILED` / „nie można połączyć się z serwerem”**: program załadował libjack
+z jackd2 zamiast z PipeWire. Uruchom przez `pw-jack target/release/looper --play`, albo
+na stałe (Debian/Ubuntu):
+
 ```bash
-sudo apt install pipewire-jack qpwgraph libjack-jackd2-dev
+sudo cp /usr/share/doc/pipewire/examples/ld.so.conf.d/pipewire-jack-*.conf /etc/ld.so.conf.d/
+sudo ldconfig
 ```
 
 - Użytkownik z uprawnieniami czasu rzeczywistego (rtkit lub grupa `audio`/`pipewire`).

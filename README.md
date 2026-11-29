@@ -9,7 +9,7 @@ Szczegóły: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](do
 
 ## Uruchomienie
 
-Wymagania: Rust (stable), `libjack-jackd2-dev` (lub `pipewire-jack`), działający PipeWire lub JACK.
+Wymagania: Rust (stable), nagłówki JACK i `pipewire-jack` - pakiety dla dystrybucji i rozwiązywanie problemów w [docs/HARDWARE.md](docs/HARDWARE.md#linux).
 
 ```bash
 cargo run --release -- --play
