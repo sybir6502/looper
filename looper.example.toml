@@ -1,0 +1,24 @@
+# Przykładowa konfiguracja. Skopiuj jako looper.toml i zmień, co trzeba.
+# Każde pole ma wartość domyślną - plik może zawierać tylko różnice.
+
+[transport]
+bpm = 120.0          # tymczasowo; docelowo tempo wyznaczy pierwsza pętla
+beats_per_bar = 4
+metronome = true
+
+[jack]
+client_name = "looper"
+auto_connect = true
+playback = "UMC202HD"           # fragment nazwy portów wyjściowych; "" = pierwsze dwa fizyczne
+midi_inputs = ["LPD8", "Pedal"] # fragmenty nazw źródeł MIDI; [] = wszystkie sprzętowe
+
+[midi]
+# AKAI LPD8 MK2, program 1 (perkusja). Sprawdź w edytorze Akai, jakie nuty i CC
+# faktycznie wysyła Twój egzemplarz - nieznane komunikaty program wypisuje na konsoli.
+drum_channel = 1
+pad_notes = [36, 37, 38, 39, 40, 41, 42, 43]
+knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # K1 master, K2 perkusja, K3 metronom
+
+# Pedał: Note On (vel 127) przy wciśnięciu, Note Off przy puszczeniu.
+pedal_channel = 16
+pedal_notes = [60, 62]   # przycisk główny, następna ścieżka

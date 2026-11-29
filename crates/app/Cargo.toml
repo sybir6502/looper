@@ -1,0 +1,14 @@
+[package]
+name = "looper"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+assert_no_alloc = "1.1.2"
+clap = { version = "4.6.10", features = ["derive"] }
+jack = "0.14.0"
+rtrb = "0.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+engine = { package = "looper-engine", path = "../engine" }

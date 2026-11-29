@@ -1,0 +1,58 @@
+# Sprzęt
+
+## AKAI LPD8 MK2
+
+Cztery programy kontrolera = cztery warstwy, rozróżniane po **kanale MIDI**
+(ustaw w edytorze Akai: program 1 → kanał 1, program 2 → kanał 2 itd.).
+
+| Program | Kanał | Pady | Gałki |
+|---|---|---|---|
+| 1 Perkusja | 1 | 8 brzmień zestawu | K1 master, K2 perkusja, K3 metronom, reszta wolna |
+| 2 Ścieżki | 2 | wybór / mute ścieżek 1-8 | głośności ścieżek |
+| 3 Sample | 3 | one-shoty i frazy | głośności, filtry |
+| 4 Efekty | 4 | włącz/wyłącz efekty | parametry efektów |
+
+Zaimplementowany jest program 1. Domyślne nuty padów 36-43 i CC gałek 70-77 trzeba
+potwierdzić na sprzęcie - program wypisuje każdy nieprzypisany komunikat
+(`MIDI (nieprzypisane) kanał N: [..]`), a wartości ustawia się w `looper.toml`.
+Sterowanie diodami padów - później, do sprawdzenia, czy kontroler na to pozwala.
+
+## Pedał (własna konstrukcja, USB MIDI)
+
+UMC202HD nie ma portów MIDI, więc pedał musi być **USB MIDI class-compliant**
+(np. Pi Pico / Arduino z natywnym USB).
+
+| Parametr | Wartość |
+|---|---|
+| Kanał | 16 |
+| Przycisk główny | nuta 60 (C4) |
+| Drugi przycisk | nuta 62 (D4) |
+| Wciśnięcie | Note On, velocity 127 |
+| Puszczenie | Note Off (lub Note On z velocity 0) - **obowiązkowe** |
+
+- Gesty (tap, podwójny tap, przytrzymanie = undo, długie = clear) rozpoznaje program
+  na podstawie czasów wciśnięcia i puszczenia; pedał wysyła tylko surowe zdarzenia.
+- **Debounce bez opóźnienia**: wyślij komunikat na pierwszym zboczu, potem ignoruj
+  przełącznik przez 20-30 ms. Moment wciśnięcia zamyka pierwszą pętlę i wyznacza tempo.
+- Prototyp wypisuje `pedał 1 ▼` / `pedał 1 ▲ (trzymany N ms)` - wygodne do testów firmware'u.
+
+## Behringer UMC202HD
+
+Class-compliant (`snd-usb-audio`), 2 wejścia / 2 wyjścia.
+
+- **IN 1**: bas, przełącznik INST (Hi-Z). **IN 2**: mikrofon (+48V dla pojemnościowego).
+- Start: 48 kHz, bufor 128; jeśli bez xrunów - spróbuj 64.
+- **Direct Monitor**: w stronę INPUT = monitoring sprzętowy bez opóźnienia (sucho);
+  na PLAYBACK, gdy monitorujemy przez program (z efektami). Nie oba naraz - słychać
+  podwójny sygnał z przesunięciem.
+- Kalibracja opóźnienia (planowana): kabel OUT L → IN 1, program mierzy przesunięcie impulsu.
+
+## Linux
+
+```bash
+sudo apt install pipewire-jack qpwgraph libjack-jackd2-dev
+```
+
+- Użytkownik z uprawnieniami czasu rzeczywistego (rtkit lub grupa `audio`/`pipewire`).
+- Mały bufor PipeWire na czas sesji: `pw-metadata -n settings 0 clock.force-quantum 128`.
+- Program uruchamiany przez `pw-jack` tylko wtedy, gdy system nie podmienia libjack sam.
