@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use engine::Command;
-use engine::looper::{INPUTS, TRACKS, TrackAction};
+use engine::looper::{INPUTS, PAD_SOURCE, TRACKS, TrackAction};
 use engine::midi::PADS;
 
 use crate::audiofile;
@@ -50,7 +50,7 @@ fn print_help(app: &App) {
         .collect();
     println!(
         "\nKomendy: play | stop | bpm <n> | metro on|off | pad <1-8> [vel] | help | quit\n\
-         Looper:  pedal [1|2] | tap <ś> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2>\n\
+         Looper:  pedal [1|2] | tap <ś> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2|pad>\n\
          \x20        sel <ś> | vol <ś> <0-100> | calibrate\n\
          Sesje:   save [nazwa] | load <nazwa> | sessions\n\
          Pady:    samples | padfile <n> <plik.wav> | padrec <n> <1|2> | padstop | padreset <n>\n\
@@ -134,6 +134,7 @@ fn handle_line(app: &mut App, line: &str) -> bool {
                 ("undo", _) => TrackAction::Undo,
                 ("clear", _) => TrackAction::Clear,
                 ("mute", _) => TrackAction::ToggleMute,
+                ("in", Some("pad")) => TrackAction::SetInput(PAD_SOURCE as u8),
                 ("in", i) => match input(i) {
                     Some(i) => TrackAction::SetInput(i),
                     None => return complain(line),

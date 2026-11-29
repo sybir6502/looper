@@ -20,8 +20,8 @@ use calibration::{CalibrationResult, Calibrator};
 use drums::DrumMachine;
 use kit::Kit;
 use looper::{
-    ExportJob, INPUTS, Looper, LooperConfig, POOL_TARGET, Request, SessionData, TrackAction,
-    TrackInfo,
+    ExportJob, INPUTS, Looper, LooperConfig, PAD_SOURCE, POOL_TARGET, Request, SOURCES,
+    SessionData, TrackAction, TrackInfo,
 };
 use midi::{Action, MidiMap, MidiMessage};
 use padrec::{PadRecState, PadRecorder};
@@ -392,7 +392,15 @@ impl Engine {
                 self.metronome.click(beat.beat == 0);
                 self.emit(Event::Beat(beat));
             }
-            self.looper.write_input(t, x);
+            // The pads are generated first so loops can record them as a source.
+            let drum = {
+                let gain = self.gains[1].next();
+                self.drums.next_sample() * gain
+            };
+            let mut sources = [0.0; SOURCES];
+            sources[..INPUTS].copy_from_slice(&x);
+            sources[PAD_SOURCE] = drum;
+            self.looper.write_input(t, sources);
             self.looper.update(t, &mut self.transport, &mut self.events);
 
             let pad = self.pad_recorder.pad();
@@ -417,8 +425,8 @@ impl Engine {
                 self.emit(Event::Calibration(result));
             }
 
-            let [master, drums, metro, loops] = &mut self.gains;
-            let s = self.drums.next_sample() * drums.next()
+            let [master, _, metro, loops] = &mut self.gains;
+            let s = drum
                 + self.metronome.next_sample() * metro.next()
                 + self.looper.output(t, self.transport.playing()) * loops.next();
             let s = s * master.next();

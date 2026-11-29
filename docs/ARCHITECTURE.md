@@ -97,6 +97,10 @@ w wątku audio przerywa testy.
 
 Każda ścieżka ma własną głośność (suwak w kafelku, gałki LPD8 w programie 2).
 
+**Źródła nagrywania**: `IN1`, `IN2` albo `PAD` - wewnętrzna szyna perkusji (pady po głośności
+perkusji, bez metronomu). Pady nie przechodzą przez interfejs, więc dla `PAD` kompensacja
+opóźnienia wynosi 0; historia źródeł obejmuje też szynę padów (spóźniony start działa tak samo).
+
 Do zrobienia: pętle 2×/4× dłuższe od bazowej, korekta liczby taktów (×2/÷2), przenikanie
 na granicach pętli, monitoring programowy z efektami.
 

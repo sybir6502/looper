@@ -1,9 +1,18 @@
 //! Turning engine events into human-readable log lines (shared by console and GUI).
 
 use engine::Event;
-use engine::looper::TrackState;
+use engine::looper::{PAD_SOURCE, TrackState};
 use engine::midi::PEDAL_BUTTONS;
 use engine::padrec::PadRecState;
+
+/// "IN1", "IN2" or "PAD".
+pub fn source_name(source: u8) -> String {
+    if source as usize == PAD_SOURCE {
+        "PAD".into()
+    } else {
+        format!("IN{}", source + 1)
+    }
+}
 
 pub fn state_name(state: TrackState) -> &'static str {
     match state {
@@ -64,10 +73,10 @@ impl EventDescriber {
             Event::Bpm(bpm) => format!("tempo {bpm:.1} BPM"),
             Event::Playing(on) => (if on { "▶ start" } else { "■ stop" }).to_string(),
             Event::Track { track, info } => format!(
-                "ścieżka {}: {} (IN{}, warstwy {}{})",
+                "ścieżka {}: {} ({}, warstwy {}{})",
                 track + 1,
                 state_name(info.state),
-                info.input + 1,
+                source_name(info.input),
                 info.layers,
                 if info.muted { ", wyciszona" } else { "" }
             ),

@@ -14,14 +14,14 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use engine::looper::{INPUTS, TRACKS, TrackAction, TrackState};
+use engine::looper::{INPUTS, SOURCES, TRACKS, TrackAction, TrackState};
 use engine::midi::{PADS, PEDAL_BUTTONS};
 use engine::padrec::PadRecState;
 use engine::{Command, Event, Param};
 
 use crate::audiofile;
 use crate::control::App;
-use crate::events::state_name;
+use crate::events::{source_name, state_name};
 use crate::sessions;
 
 /// Pads 1-4 on the home row, 5-8 above them - the same 2×4 layout as the LPD8.
@@ -606,7 +606,8 @@ impl Gui {
             inner.right_top() - Vec2::new(46.0, 0.0),
             Vec2::new(46.0, 22.0),
         );
-        let in_label = format!("IN{}", info.input + 1);
+        // Recording source: IN1 → IN2 → PAD (the pads/drums played live).
+        let in_label = source_name(info.input);
         if ui
             .put(
                 in_rect,
@@ -614,7 +615,7 @@ impl Gui {
             )
             .clicked()
         {
-            let next = (info.input + 1) % INPUTS as u8;
+            let next = (info.input + 1) % SOURCES as u8;
             self.track_action(tr, TrackAction::SetInput(next));
         }
 

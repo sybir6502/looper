@@ -39,7 +39,8 @@ Działa też jako wirtualny kontroler na ekranie dotykowym: pady w układzie LPD
 
 ### Looper w skrócie
 
-1. Wybierz wejście ścieżki (`IN1` bas, `IN2` mikrofon - przycisk w rogu kafelka).
+1. Wybierz źródło ścieżki przyciskiem w rogu kafelka: `IN1` (np. bas), `IN2` (mikrofon)
+   albo `PAD` - perkusja i sample grane na padach (LPD8, ekran, klawiatura).
 2. Pedał 1 (lub `Enter`): start nagrywania, pedał 1 ponownie: koniec - ta pętla wyznacza
    tempo i rusza metronom. Zaznaczenie przechodzi na następną pustą ścieżkę.
 3. Pedał 1 na kolejnej ścieżce: nagranie zaczyna się od najbliższego taktu i trwa jedną pętlę.

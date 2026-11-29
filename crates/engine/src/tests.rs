@@ -3,7 +3,7 @@
 
 use super::*;
 use calibration::CalibrationResult;
-use looper::{ExportItem, TrackData, TrackState};
+use looper::{ExportItem, PAD_SOURCE, TrackData, TrackState};
 use padrec::PadRecState;
 
 const SR: u32 = 48_000;
@@ -584,4 +584,41 @@ fn pad_can_be_recorded_and_replaced() {
             pad: 1,
             state: PadRecState::Waiting
         }));
+}
+
+#[test]
+fn pads_can_be_recorded_into_a_loop_without_latency_shift() {
+    // With a large input latency the pad source must still land exactly in time.
+    let mut rig = Rig::with_latency(512);
+    rig.cmd(Command::Track {
+        track: 0,
+        action: TrackAction::SetInput(PAD_SOURCE as u8),
+    });
+    let t0 = 6400;
+    let t1 = t0 + BAR;
+    rig.run_until(t0, &silence);
+    rig.tap(0);
+    rig.run_until(t0 + 1024, &silence);
+    rig.cmd(Command::TriggerPad {
+        pad: 0,
+        velocity: 127,
+    });
+    // Microphone noise on input 1 must not end up in a PAD track.
+    rig.run_until(t1, &|t| if t % 97 == 0 { 0.3 } else { 0.0 });
+    rig.tap(0);
+    rig.run_until(t1 + BAR, &silence);
+    assert_eq!(rig.track(0).unwrap().input, PAD_SOURCE as u8);
+    // The loop replays the kick exactly one loop later, at the same level.
+    let live = &rig.out[(t0 + 1024) as usize..(t0 + 1024 + 2000) as usize];
+    let replay = &rig.out[(t1 + 1024) as usize..(t1 + 1024 + 2000) as usize];
+    assert!(live.iter().any(|s| s.abs() > 0.1));
+    for (a, b) in live.iter().zip(replay) {
+        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    }
+    // ...and nothing from the input.
+    assert!(
+        rig.out[(t1 + 50_000) as usize..(t1 + 90_000) as usize]
+            .iter()
+            .all(|s| s.abs() < 1e-6)
+    );
 }

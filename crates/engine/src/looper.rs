@@ -19,6 +19,10 @@ use crate::{Event, Returned};
 
 pub const TRACKS: usize = 8;
 pub const INPUTS: usize = 2;
+/// Recording sources: the audio inputs plus the internal drum/pad bus.
+pub const SOURCES: usize = INPUTS + 1;
+/// Source index of the pads (drum machine output after its volume).
+pub const PAD_SOURCE: usize = INPUTS;
 pub const MAX_LAYERS: usize = 8;
 /// How many spare buffers the control side keeps in the engine's pool.
 pub const POOL_TARGET: usize = 6;
@@ -67,7 +71,7 @@ pub struct TrackInfo {
     /// Base recording plus overdubs.
     pub layers: u8,
     pub muted: bool,
-    /// 0-based input channel.
+    /// Recording source: 0-based input channel, or [`PAD_SOURCE`] for the pads.
     pub input: u8,
     /// Knob position 0..=1.
     pub volume: f32,
@@ -238,7 +242,8 @@ pub struct Looper {
     pool: Vec<Box<[f32]>>,
     garbage: Producer<Returned>,
     gain_coeff: f32,
-    history: [Box<[f32]>; INPUTS],
+    /// Recent signal of every source, for late starts and pad pre-roll.
+    history: [Box<[f32]>; SOURCES],
     sample_rate: u32,
     latency: u64,
     late_window: u64,
@@ -393,18 +398,30 @@ impl Looper {
 
     // ---------------------------------------------------------------- per sample
 
-    /// Stores input history and writes input into active recording windows.
+    /// Round-trip latency of a source: audio inputs arrive late, the pads are internal
+    /// and heard the moment they are generated.
+    fn source_latency(&self, source: usize) -> u64 {
+        if source == PAD_SOURCE {
+            0
+        } else {
+            self.latency
+        }
+    }
+
+    /// Stores source history and writes sources into active recording windows.
     #[inline]
-    pub fn write_input(&mut self, t: u64, x: [f32; INPUTS]) {
+    pub fn write_input(&mut self, t: u64, x: [f32; SOURCES]) {
         let h = self.history[0].len() as u64;
         for (k, &s) in x.iter().enumerate() {
             self.history[k][(t % h) as usize] = s;
-            self.meter_peak[k] = self.meter_peak[k].max(s.abs());
         }
-        let Some(m) = t.checked_sub(self.latency) else {
-            return;
-        };
+        for (peak, s) in self.meter_peak.iter_mut().zip(&x[..INPUTS]) {
+            *peak = peak.max(s.abs());
+        }
         for tr in 0..TRACKS {
+            let Some(m) = t.checked_sub(self.source_latency(self.tracks[tr].input)) else {
+                continue;
+            };
             for g in 0..2 {
                 let Some(gate) = self.tracks[tr].gates[g] else {
                     continue;
@@ -444,7 +461,8 @@ impl Looper {
                 TrackState::Recording if self.first_track == Some(tr) => {
                     // First-loop buffer about to overflow: close the loop here.
                     let cap = track.layers.first().map_or(0, |l| l.buf.len() as u64);
-                    if t.saturating_sub(track.rec_start) + self.latency + 1 >= cap {
+                    let lat = self.source_latency(track.input);
+                    if t.saturating_sub(track.rec_start) + lat + 1 >= cap {
                         self.close_first(tr, t, transport, ev);
                     }
                 }
@@ -512,11 +530,12 @@ impl Looper {
     fn fill_from_history(&mut self, tr: usize, gate: Gate, now: u64) {
         let h = self.history[0].len() as u64;
         let input = self.tracks[tr].input;
-        let Some(captured_until) = now.checked_sub(self.latency) else {
+        let lat = self.source_latency(input);
+        let Some(captured_until) = now.checked_sub(lat) else {
             return;
         };
         for m in gate.start..captured_until {
-            let c = m + self.latency;
+            let c = m + lat;
             if now - c >= h {
                 continue;
             }
@@ -649,7 +668,8 @@ impl Looper {
         } else {
             now
         };
-        end = end.min(start + cap.saturating_sub(self.latency + 1));
+        let lat = self.source_latency(self.tracks[tr].input);
+        end = end.min(start + cap.saturating_sub(lat + 1));
         let len = end.saturating_sub(start);
         if len < self.min_loop {
             push(ev, Event::Warning("pętla za krótka - anulowano"));
@@ -838,7 +858,7 @@ impl Looper {
                 self.tracks[tr].muted = !self.tracks[tr].muted;
                 self.emit_track(tr, ev);
             }
-            TrackAction::SetInput(i) if (i as usize) < INPUTS => {
+            TrackAction::SetInput(i) if (i as usize) < SOURCES => {
                 self.tracks[tr].input = i as usize;
                 self.emit_track(tr, ev);
             }
@@ -874,7 +894,7 @@ impl Looper {
     /// Input captured at clock `t`, if still in the history (about the last second).
     pub fn history(&self, input: usize, t: u64, now: u64) -> Option<f32> {
         let h = self.history[0].len() as u64;
-        (input < INPUTS && t <= now && now - t < h).then(|| self.history[input][(t % h) as usize])
+        (input < SOURCES && t <= now && now - t < h).then(|| self.history[input][(t % h) as usize])
     }
 
     // ---------------------------------------------------------------- sessions
@@ -939,7 +959,7 @@ impl Looper {
                 continue;
             }
             let track = &mut self.tracks[tr];
-            track.input = (saved.input as usize).min(INPUTS - 1);
+            track.input = (saved.input as usize).min(SOURCES - 1);
             track.muted = saved.muted;
             track.volume = saved.volume.clamp(0.0, 1.0);
             track.gain = track.volume * track.volume;
