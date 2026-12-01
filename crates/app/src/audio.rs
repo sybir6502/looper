@@ -162,56 +162,98 @@ fn connect_ports(
     own: &OwnPorts,
     report: &mut Vec<String>,
 ) -> (Option<String>, Option<String>) {
-    let matches = |name: &str, pat: &str| name.to_lowercase().contains(&pat.to_lowercase());
-    let physical = |flag: jack::PortFlags, pattern: &str| -> Vec<String> {
-        client
-            .ports(None, Some("audio"), flag | jack::PortFlags::IS_PHYSICAL)
-            .into_iter()
-            .filter(|p| pattern.is_empty() || matches(p, pattern))
-            .take(2)
-            .collect()
+    let physical = |kind: &str, flag: jack::PortFlags| {
+        client.ports(None, Some(kind), flag | jack::PortFlags::IS_PHYSICAL)
     };
 
     // Audio outputs.
-    let playback = physical(jack::PortFlags::IS_INPUT, &cfg.jack.playback);
+    let playback = choose(
+        physical("audio", jack::PortFlags::IS_INPUT),
+        None,
+        std::slice::from_ref(&cfg.jack.playback),
+        "jack.playback",
+        report,
+    );
     if playback.is_empty() {
-        report
-            .push("! brak pasujących portów wyjściowych audio - podłącz ręcznie (qpwgraph)".into());
+        report.push("! brak wyjść audio - podłącz ręcznie (qpwgraph)".into());
     }
-    for (src, dst) in own.outputs.iter().zip(playback.iter().cycle()) {
+    for (src, dst) in own.outputs.iter().zip(playback.iter().take(2).cycle()) {
         report.push(connect(client, src, dst));
     }
 
     // Audio inputs: IN 1 -> in_1, IN 2 -> in_2.
-    let capture = physical(jack::PortFlags::IS_OUTPUT, &cfg.jack.capture);
+    let capture = choose(
+        physical("audio", jack::PortFlags::IS_OUTPUT),
+        None,
+        std::slice::from_ref(&cfg.jack.capture),
+        "jack.capture",
+        report,
+    );
     if capture.is_empty() {
-        report.push("! brak pasujących wejść audio - nagrywanie nie usłyszy instrumentów".into());
+        report.push("! brak wejść audio - nagrywanie nie usłyszy instrumentów".into());
     }
     for (src, dst) in capture.iter().zip(own.inputs.iter()) {
         report.push(connect(client, src, dst));
     }
 
     // MIDI sources: JACK merges all connections into our single input port, sorted by time.
-    let sources: Vec<String> = if cfg.jack.midi_inputs.is_empty() {
-        client.ports(
-            None,
-            Some("midi"),
-            jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL,
-        )
-    } else {
-        client
-            .ports(None, Some("midi"), jack::PortFlags::IS_OUTPUT)
-            .into_iter()
-            .filter(|p| cfg.jack.midi_inputs.iter().any(|pat| matches(p, pat)))
-            .collect()
-    };
+    // Patterns may also name software ports; without them, hardware ports are used.
+    let sources = choose(
+        physical("midi", jack::PortFlags::IS_OUTPUT),
+        Some(client.ports(None, Some("midi"), jack::PortFlags::IS_OUTPUT)),
+        &cfg.jack.midi_inputs,
+        "jack.midi_inputs",
+        report,
+    );
     if sources.is_empty() {
         report.push("! nie znaleziono źródeł MIDI (LPD8, pedał) - sprawdź podłączenie".into());
     }
-    for src in sources {
-        report.push(connect(client, &src, &own.midi));
+    for src in &sources {
+        report.push(connect(client, src, &own.midi));
     }
     (capture.into_iter().next(), playback.into_iter().next())
+}
+
+/// Picks ports by name fragments (case-insensitive) from `candidates` (default:
+/// `defaults`). Empty patterns mean "the defaults". If patterns match nothing, the defaults
+/// are used anyway and the log lists what exists, so a wrong name never leaves the
+/// program silent.
+fn choose(
+    defaults: Vec<String>,
+    candidates: Option<Vec<String>>,
+    patterns: &[String],
+    setting: &str,
+    report: &mut Vec<String>,
+) -> Vec<String> {
+    let patterns: Vec<String> = patterns
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if patterns.is_empty() {
+        return defaults;
+    }
+    let candidates = candidates.unwrap_or_else(|| defaults.clone());
+    let chosen: Vec<String> = candidates
+        .iter()
+        .filter(|name| {
+            let name = name.to_lowercase();
+            patterns.iter().any(|p| name.contains(p))
+        })
+        .cloned()
+        .collect();
+    if chosen.is_empty() {
+        report.push(format!(
+            "! {setting}: żaden port nie pasuje do {patterns:?} - używam domyślnych. Dostępne: {}",
+            if candidates.is_empty() {
+                "(brak)".to_string()
+            } else {
+                candidates.join(", ")
+            }
+        ));
+        return defaults;
+    }
+    chosen
 }
 
 /// Hardware capture latency + playback latency as reported by JACK. A loopback

@@ -1,5 +1,7 @@
 # Przykładowa konfiguracja. Skopiuj jako looper.toml i zmień, co trzeba.
-# Każde pole ma wartość domyślną - plik może zawierać tylko różnice.
+# Każde pole ma wartość domyślną - plik może zawierać tylko różnice, np. sam:
+#   [midi]
+#   drum_channel = 10
 
 [transport]
 bpm = 120.0          # tymczasowo; docelowo tempo wyznaczy pierwsza pętla
@@ -9,9 +11,12 @@ metronome = true
 [jack]
 client_name = "looper"
 auto_connect = true
-playback = "UMC202HD"           # fragment nazwy portów wyjściowych; "" = pierwsze dwa fizyczne
-capture = "UMC202HD"            # fragment nazwy portów wejściowych (IN 1, IN 2)
-midi_inputs = ["LPD8", "Pedal"] # fragmenty nazw źródeł MIDI; [] = wszystkie sprzętowe
+# Fragmenty nazw portów (wielkość liter bez znaczenia); puste = domyślne porty sprzętowe.
+# Jeśli fragment niczego nie znajdzie, program użyje domyślnych i wypisze w logu dostępne
+# nazwy - stamtąd (albo z qpwgraph / `pw-jack jack_lsp`) skopiuj właściwy fragment.
+playback = ""        # np. "UMC202HD"
+capture = ""         # np. "UMC202HD" (IN 1, IN 2)
+midi_inputs = []     # np. ["LPD8", "Pedal"]
 
 [midi]
 # AKAI LPD8 MK2, program 1 (perkusja). Sprawdź w edytorze Akai, jakie nuty i CC
@@ -40,5 +45,5 @@ min_loop_ms = 300.0
 [gate]
 # Bramka szumów na wejściach [IN1, IN2]: poniżej progu wejście jest wyciszane
 # (nie nagrywa szumu otoczenia). Próg -80..-10 dB; zmienisz go też w GUI.
-enabled = [false, true]
+enabled = [false, false]
 threshold_db = [-45.0, -45.0]
