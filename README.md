@@ -17,7 +17,8 @@ Wymagania: Rust (stable), nagłówki JACK i `pipewire-jack` - pakiety dla dystry
 cargo run --release -- --play
 ```
 
-Opcje: `--config plik.toml`, `--bpm 100`, `--play`, `--no-connect`, `--headless`, `--verbose`.
+Opcje: `--config plik.toml`, `--session nazwa`, `--bpm 100`, `--play`, `--no-connect`,
+`--headless`, `--verbose`.
 Konfiguracja: skopiuj `looper.example.toml` jako `looper.toml`.
 
 ### GUI (domyślnie)
@@ -57,8 +58,16 @@ Direct Monitor w UMC202HD.
 - **Sample pod padami**: „Edytuj pady…”, dotknij pada - okno pozwala nagrać dźwięk z IN1/IN2
   (startuje sam, gdy zagrasz), wybrać plik WAV z katalogu sampli albo wrócić do dźwięku
   wbudowanego. Katalog sampli: `~/.local/share/looper/samples` (lub `[paths]` w `looper.toml`).
-- **Sesje**: przycisk „Sesja: …” na górze - zapis pod nazwą i wczytanie zapisanych. Sesja
-  zawiera pętle z warstwami, sample padów, głośności i tempo; po wczytaniu naciśnij Start.
+- **Sesje**: przyciski „Zapisz sesję…” / „Otwórz sesję…” w prawym panelu (Ctrl+S / Ctrl+O),
+  przy starcie `--session <nazwa lub ścieżka>`. Sesja zawiera pętle z warstwami, długości
+  ścieżek, sample padów, głośności, bramki i tempo; po wczytaniu naciśnij Start. Sesję spoza
+  katalogu sesji otworzysz, podając pełną ścieżkę do jej katalogu.
+- **Bramka szumów** (panel „Wejścia”): „bramka” + próg w dB dla IN1/IN2. Poniżej progu wejście
+  jest wyciszane w nagraniach - biała kreska na wskaźniku pokazuje próg, „(bramka)” znaczy,
+  że bramka jest teraz zamknięta. Ustaw próg nad szumem otoczenia, a pod cichym śpiewem.
+- **Długość ścieżki**: przycisk „2t”/„4t”… obok `IN1` na pustej ścieżce - wielokrotność pętli
+  bazowej (×1, 2, 3, 4, 6, 8), np. 8-taktowa partia wokalu nad 2-taktowym bitem.
+  `÷2` / `×2` przy opisie pętli na górnym pasku poprawia zgadniętą liczbę taktów (i tempo).
 
 Pady i pedał z GUI mają kilka ms większe opóźnienie niż MIDI - do testów wystarczy,
 do grania lepszy jest LPD8.
@@ -67,7 +76,7 @@ do grania lepszy jest LPD8.
 
 Komendy: `play`, `stop`, `bpm 100`, `metro on|off`, `pad 1 [vel]`, `pedal [1|2]`,
 `tap <ś>`, `undo <ś>`, `clear <ś>|all`, `mute <ś>`, `in <ś> <1|2>`, `sel <ś>`, `vol <ś> <0-100>`,
-`calibrate`, `save [nazwa]`, `load <nazwa>`, `sessions`, `samples`, `padfile <n> <plik>`,
+`len <ś> <1-8>`, `bars <n>`, `gate <1|2> on|off|<dB>`, `calibrate`, `save [nazwa]`, `load <nazwa>`, `sessions`, `samples`, `padfile <n> <plik>`,
 `padrec <n> <1|2>`, `padstop`, `padreset <n>`, `help`, `quit`.
 
 ## Testy

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use engine::looper::LooperConfig;
+use engine::looper::{INPUTS, LooperConfig};
 use engine::midi::{KNOBS, MidiMap, PADS, PEDAL_BUTTONS};
 use serde::Deserialize;
 
@@ -16,6 +16,24 @@ pub struct Config {
     pub midi: MidiConfig,
     pub looper: LooperSection,
     pub paths: PathsConfig,
+    pub gate: GateConfig,
+}
+
+/// Noise gates at startup, per input (IN1, IN2); adjustable in the GUI.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateConfig {
+    pub enabled: [bool; INPUTS],
+    pub threshold_db: [f32; INPUTS],
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        GateConfig {
+            enabled: [false; INPUTS],
+            threshold_db: [engine::gate::DEFAULT_THRESHOLD_DB; INPUTS],
+        }
+    }
 }
 
 /// Where sessions and pad samples live. Empty: the defaults under ~/.local/share/looper.

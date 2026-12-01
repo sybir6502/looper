@@ -43,6 +43,9 @@ struct Args {
     /// Text console instead of the GUI.
     #[arg(long)]
     headless: bool,
+    /// Open a saved session at start: a name from the sessions directory or a path.
+    #[arg(short, long)]
+    session: Option<String>,
     /// Quit after this many seconds (headless only; for tests).
     #[arg(long)]
     duration: Option<f64>,
@@ -69,7 +72,24 @@ fn main() -> Result<()> {
         let _ = ctl.send(Command::Play);
     }
 
+    for (input, (&enabled, &threshold_db)) in cfg
+        .gate
+        .enabled
+        .iter()
+        .zip(&cfg.gate.threshold_db)
+        .enumerate()
+    {
+        let settings = engine::gate::GateSettings {
+            enabled,
+            threshold_db,
+        };
+        let _ = ctl.send(Command::SetGate { input, settings });
+    }
+
     let mut app = control::App::new(ctl, session, &cfg, args.verbose);
+    if let Some(name) = &args.session {
+        app.load_session(name);
+    }
     if args.headless {
         console::run(&mut app, args.duration);
     } else {

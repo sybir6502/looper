@@ -98,6 +98,18 @@ impl Transport {
         }
     }
 
+    /// Changes the beat length keeping the grid origin (bar 1 stays where it was).
+    pub fn change_beat_len(&mut self, samples_per_beat: f64, now: u64) {
+        if samples_per_beat > 0.0 {
+            self.samples_per_beat = samples_per_beat;
+            self.resync(now);
+        }
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
     pub fn stop(&mut self) {
         self.playing = false;
     }

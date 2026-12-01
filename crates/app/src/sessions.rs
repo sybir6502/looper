@@ -10,7 +10,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use engine::looper::{ExportItem, ExportJob, SessionData, TRACKS, TrackData, TrackState};
+use engine::gate::GateSettings;
+use engine::looper::{
+    ExportItem, ExportJob, MAX_LENGTH, SessionData, TRACKS, TrackData, TrackState,
+};
 use engine::midi::PADS;
 use engine::{Command, Controller};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,19 @@ pub struct LoopMeta {
 pub struct MixMeta {
     pub params: Vec<f32>,
     pub metronome: bool,
+    /// Noise gate per input.
+    #[serde(default)]
+    pub gates: Vec<GateMeta>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct GateMeta {
+    pub enabled: bool,
+    pub threshold_db: f32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -54,6 +70,9 @@ pub struct TrackMeta {
     pub input: u8,
     pub muted: bool,
     pub volume: f32,
+    /// Length as a multiple of the base loop.
+    #[serde(default = "one")]
+    pub length: u32,
     pub layers: Vec<String>,
 }
 
@@ -71,6 +90,7 @@ pub struct Loaded {
     pub pads: Vec<(usize, String, Vec<f32>)>,
     pub params: Vec<f32>,
     pub metronome: bool,
+    pub gates: Vec<GateSettings>,
 }
 
 pub enum Outcome {
@@ -153,6 +173,14 @@ impl Sessions {
             mix: MixMeta {
                 params: mirror.params.to_vec(),
                 metronome: mirror.metronome,
+                gates: mirror
+                    .gates
+                    .iter()
+                    .map(|g| GateMeta {
+                        enabled: g.enabled,
+                        threshold_db: g.threshold_db,
+                    })
+                    .collect(),
             },
             tracks: Vec::new(),
             pads: Vec::new(),
@@ -176,11 +204,12 @@ impl Sessions {
                     continue;
                 }
                 let mut layers = Vec::new();
+                let track_len = len as usize * info.length.max(1) as usize;
                 for layer in 0..info.layers as usize {
                     items.push(ExportItem {
                         track: tr,
                         layer,
-                        data: vec![0.0; len as usize].into_boxed_slice(),
+                        data: vec![0.0; track_len].into_boxed_slice(),
                     });
                     layers.push(format!("t{}-l{}.wav", tr + 1, layer + 1));
                 }
@@ -189,6 +218,7 @@ impl Sessions {
                     input: info.input,
                     muted: info.muted,
                     volume: info.volume,
+                    length: info.length,
                     layers,
                 });
             }
@@ -227,14 +257,22 @@ impl Sessions {
         self.results = Some(rx);
     }
 
-    /// Starts loading a saved session.
+    /// Starts loading a saved session: a name from the sessions directory, or a path to
+    /// a session directory anywhere (e.g. a copy on a USB stick).
     pub fn load(&mut self, name: &str) -> Result<()> {
         if self.busy() {
             bail!("poprzedni zapis lub odczyt jeszcze trwa");
         }
         let (tx, rx) = mpsc::channel();
-        let dir = self.dir.join(sanitize(name)?);
-        let name = name.to_string();
+        let (dir, name) = if name.contains('/') {
+            let dir = PathBuf::from(name.trim_end_matches('/'));
+            let name = dir
+                .file_name()
+                .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
+            (dir, name)
+        } else {
+            (self.dir.join(sanitize(name)?), name.trim().to_string())
+        };
         let sample_rate = self.sample_rate;
         std::thread::spawn(move || {
             let outcome = match read_session(&dir, sample_rate) {
@@ -289,6 +327,9 @@ pub fn apply(loaded: Loaded, ctl: &mut Controller, pads: &mut PadBank) {
         let _ = ctl.send(Command::SetParam(*param, value));
     }
     let _ = ctl.send(Command::SetMetronome(loaded.metronome));
+    for (input, settings) in loaded.gates.into_iter().enumerate() {
+        let _ = ctl.send(Command::SetGate { input, settings });
+    }
 }
 
 fn sanitize(name: &str) -> Result<String> {
@@ -350,6 +391,7 @@ fn read_session(dir: &Path, sample_rate: u32) -> Result<Loaded> {
         data.samples_per_beat = len as f64 / (data.bars * meta.beats_per_bar.max(1)) as f64;
         data.tracks = (0..TRACKS)
             .map(|_| TrackData {
+                length: 1,
                 input: 0,
                 muted: false,
                 volume: 1.0,
@@ -363,9 +405,10 @@ fn read_session(dir: &Path, sample_rate: u32) -> Result<Loaded> {
             track.input = t.input;
             track.muted = t.muted;
             track.volume = t.volume;
+            track.length = t.length.clamp(1, MAX_LENGTH);
             for file in &t.layers {
                 let mut audio = audiofile::read_mono(&dir.join(file), sample_rate)?;
-                audio.resize(len, 0.0);
+                audio.resize(len * track.length as usize, 0.0);
                 track.layers.push(audio.into_boxed_slice());
             }
         }
@@ -383,6 +426,15 @@ fn read_session(dir: &Path, sample_rate: u32) -> Result<Loaded> {
         pads,
         params: meta.mix.params,
         metronome: meta.mix.metronome,
+        gates: meta
+            .mix
+            .gates
+            .iter()
+            .map(|g| GateSettings {
+                enabled: g.enabled,
+                threshold_db: g.threshold_db,
+            })
+            .collect(),
     })
 }
 
@@ -439,12 +491,17 @@ mod tests {
             mix: MixMeta {
                 params: vec![0.9, 0.9, 0.6, 1.0],
                 metronome: false,
+                gates: vec![GateMeta {
+                    enabled: true,
+                    threshold_db: -42.0,
+                }],
             },
             tracks: vec![TrackMeta {
                 index: 2,
                 input: 1,
                 muted: true,
                 volume: 0.7,
+                length: 2,
                 layers: vec!["t3-l1.wav".into()],
             }],
             pads: vec![PadMeta {
@@ -453,7 +510,7 @@ mod tests {
                 file: "pad5.wav".into(),
             }],
         };
-        let mut layer = vec![0.0f32; 1000];
+        let mut layer = vec![0.0f32; 2000];
         layer[10] = 0.25;
         let save = PendingSave {
             name: "test".into(),
@@ -472,14 +529,15 @@ mod tests {
         assert_eq!(loaded.data.loop_len, 1000);
         assert_eq!(loaded.data.samples_per_beat, 250.0);
         let t = &loaded.data.tracks[2];
-        assert_eq!((t.input, t.muted, t.volume), (1, true, 0.7));
+        assert_eq!((t.input, t.muted, t.volume, t.length), (1, true, 0.7, 2));
+        assert!(loaded.gates[0].enabled && loaded.gates[0].threshold_db == -42.0);
         assert_eq!(&t.layers[0][..], &layer[..]);
         assert_eq!(loaded.pads, vec![(4, "bęben".to_string(), vec![0.5; 20])]);
         assert!(!loaded.metronome);
 
         // The same session opened at 96 kHz: loops are converted and twice as long.
         let loaded = read_session(&path, 96_000).unwrap();
-        assert_eq!(loaded.data.tracks[2].layers[0].len(), 2000);
+        assert_eq!(loaded.data.tracks[2].layers[0].len(), 4000);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

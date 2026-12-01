@@ -3,6 +3,7 @@
 
 use super::*;
 use calibration::CalibrationResult;
+use gate::GateSettings;
 use looper::{ExportItem, PAD_SOURCE, TrackData, TrackState};
 use padrec::PadRecState;
 
@@ -499,6 +500,7 @@ fn export_then_load_restores_loops() {
         bars: 1,
         samples_per_beat: BAR as f64 / 4.0,
         tracks: vec![TrackData {
+            length: 1,
             input: 1,
             muted: false,
             volume: 0.5,
@@ -512,7 +514,11 @@ fn export_then_load_restores_loops() {
         (TrackState::Playing, 1, 1)
     );
     assert_eq!(rig.selected(), Some(1));
-    assert!(rig.has(|e| matches!(e, Event::Loop { len: BAR, bars: 1, bpm } if close(*bpm, 120.0))));
+    assert!(
+        rig.has(
+            |e| matches!(e, Event::LoopLoaded { len: BAR, bars: 1, bpm } if close(*bpm, 120.0))
+        )
+    );
 
     let start = rig.clock;
     rig.cmd(Command::Play);
@@ -618,6 +624,118 @@ fn pads_can_be_recorded_into_a_loop_without_latency_shift() {
     // ...and nothing from the input.
     assert!(
         rig.out[(t1 + 50_000) as usize..(t1 + 90_000) as usize]
+            .iter()
+            .all(|s| s.abs() < 1e-6)
+    );
+}
+
+// ------------------------------------------------------------------ lengths, bars, gate
+
+#[test]
+fn longer_track_records_and_repeats_over_several_base_loops() {
+    let mut rig = Rig::new();
+    let t1 = rig.first_loop(); // base loop: 1 bar
+    rig.cmd(Command::Track {
+        track: 1,
+        action: TrackAction::SetLength(2),
+    });
+    rig.run_until(t1 + 128, &silence);
+    assert_eq!(rig.track(1).unwrap().length, 2);
+    assert!(rig.has(|e| *e
+        == Event::NeedBuffers {
+            len: 2 * BAR,
+            count: looper::LONG_POOL_TARGET
+        }));
+
+    rig.run_until(t1 + 30_016, &silence);
+    rig.tap(0); // selected track 2, mid-bar: waits for the next bar, then records two bars
+    let bar = t1 + BAR;
+    let input = [bar + 500, bar + BAR + 700];
+    rig.run_until(bar + 2 * BAR + 64, &impulses(&input));
+    assert_eq!(rig.track(1).unwrap().state, TrackState::Playing);
+    rig.run_until(bar + 6 * BAR, &silence);
+    for cycle in [2, 4] {
+        let start = bar + cycle * BAR;
+        assert!(close(rig.out_at(start + 500), LOOP_GAIN), "cycle {cycle}");
+        assert!(close(rig.out_at(start + BAR + 700), LOOP_GAIN));
+        // The phrase does not repeat every base loop.
+        assert!(rig.out_at(start + BAR + 500).abs() < 1e-6);
+        assert!(rig.out_at(start + 700).abs() < 1e-6);
+    }
+    // Track 1 (one bar) still plays every bar.
+    assert!(close(rig.out_at(bar + 3 * BAR + 1000), LOOP_GAIN));
+}
+
+#[test]
+fn length_can_only_change_on_an_empty_track() {
+    let mut rig = Rig::new();
+    rig.first_loop();
+    rig.cmd(Command::Track {
+        track: 0,
+        action: TrackAction::SetLength(4),
+    });
+    rig.run_until(rig.clock + 64, &silence);
+    assert_eq!(rig.track(0).unwrap().length, 1);
+    assert!(rig.has(|e| matches!(e, Event::Warning(_))));
+}
+
+#[test]
+fn loop_bar_count_can_be_corrected() {
+    let mut rig = Rig::new();
+    rig.first_loop(); // 2 s, guessed as 1 bar at 120 BPM
+    rig.cmd(Command::SetLoopBars(2));
+    rig.run_until(rig.clock + 64, &silence);
+    assert!(rig.has(|e| matches!(e, Event::Loop { len: BAR, bars: 2, bpm } if close(*bpm, 240.0))));
+    // 8 beats per loop now.
+    let from = rig.events.len();
+    let start = rig.clock;
+    rig.run_until(start + BAR, &silence);
+    let beats = rig.events[from..]
+        .iter()
+        .filter(|e| matches!(e, Event::Beat(_)))
+        .count();
+    assert_eq!(beats, 8);
+}
+
+#[test]
+fn noise_gate_keeps_room_noise_out_of_recordings() {
+    let mut rig = Rig::new();
+    rig.cmd(Command::SetGate {
+        input: 0,
+        settings: GateSettings {
+            enabled: true,
+            threshold_db: -40.0,
+        },
+    });
+    let t0 = 6400;
+    let t1 = t0 + BAR;
+    // Constant hiss at -50 dB with one loud note in the middle.
+    let input = |t: u64| {
+        if (t0 + 40_000..t0 + 41_000).contains(&t) {
+            0.5
+        } else if t.is_multiple_of(2) {
+            0.003
+        } else {
+            -0.003
+        }
+    };
+    rig.run_until(t0, &input);
+    rig.tap(0);
+    rig.run_until(t1, &input);
+    rig.tap(0);
+    rig.run_until(t1 + BAR, &silence);
+    assert!(rig.has(|e| matches!(e, Event::Gate { input: 0, settings } if settings.enabled)));
+    // The note is there...
+    assert!(close(rig.out_at(t1 + 40_500), 0.5 * LOOP_GAIN));
+    // ...the hiss before it is gone (the gate closes ~0.23 s after the program started,
+    // i.e. ~4700 samples into this loop), and after the note's hold/release too.
+    assert!(
+        rig.out[(t1 + 6000) as usize..(t1 + 39_000) as usize]
+            .iter()
+            .all(|s| s.abs() < 1e-6)
+    );
+    assert!(
+        rig.out[(t1 + 53_000) as usize..(t1 + 90_000) as usize]
             .iter()
             .all(|s| s.abs() < 1e-6)
     );

@@ -101,8 +101,20 @@ Każda ścieżka ma własną głośność (suwak w kafelku, gałki LPD8 w progra
 perkusji, bez metronomu). Pady nie przechodzą przez interfejs, więc dla `PAD` kompensacja
 opóźnienia wynosi 0; historia źródeł obejmuje też szynę padów (spóźniony start działa tak samo).
 
-Do zrobienia: pętle 2×/4× dłuższe od bazowej, korekta liczby taktów (×2/÷2), przenikanie
-na granicach pętli, monitoring programowy z efektami.
+**Długość ścieżki** to wielokrotność pętli bazowej (`TrackAction::SetLength`, 1-8, tylko na
+pustej ścieżce): faza ścieżki = (czas od początku pętli) mod (pętla × długość), więc długa
+partia może zacząć się od dowolnego taktu. Pula buforów trzyma bufory różnych długości;
+`Event::NeedBuffers` prosi kontroler o zapas dla nowej długości, `BufferUsed { len }` o
+uzupełnienie. Pierwsza pętla zawsze ma długość 1 (definiuje jednostkę).
+
+**Korekta taktów** (`Command::SetLoopBars`): ta sama pętla jako ×2/÷2 taktów - zmienia się
+tylko tempo i siatka metronomu.
+
+**Bramka szumów** (`gate.rs`) na każdym wejściu, przed looperem i nagrywaniem padów
+(kalibracja dostaje surowy sygnał): otwarcie powyżej progu (1 ms), podtrzymanie 150 ms,
+wyciszenie 80 ms, zamknięcie 6 dB poniżej progu (histereza). Stan bramki jedzie w `Meter`.
+
+Do zrobienia: przenikanie na granicach pętli, monitoring programowy z efektami.
 
 ## Kalibracja opóźnienia
 
@@ -147,7 +159,8 @@ Efekty: najpierw proste wbudowane, potem hosting LV2 (m.in. x42-autotune na żyw
 3. Sekwencer: nagrywanie z padów do patternu, kwantyzacja, swing.
 4. ✅ Looper audio: wejścia, pierwsza pętla = tempo, overdub warstwami, undo, auto-advance,
    kompensacja opóźnienia, kalibracja, głośność ścieżek, spóźnione wciśnięcie.
-   Do zrobienia: pętle 2×/4×, przenikanie na granicach.
+   ✅ Ścieżki dłuższe od pętli bazowej, korekta taktów, bramka szumów.
+   Do zrobienia: przenikanie na granicach.
 5. UI live (egui) - ✅ wersja wstępna: ścieżki loopera, wirtualne pady i pedał (dotyk,
    klawiatura), transport, głośności, wskaźniki wejść, log. Do zrobienia: przebiegi, MIDI learn.
 6. ✅ Zapis/odczyt sesji (pętle z warstwami, sample padów, miks). Do zrobienia: sceny.

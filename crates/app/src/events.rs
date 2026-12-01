@@ -73,16 +73,25 @@ impl EventDescriber {
             Event::Bpm(bpm) => format!("tempo {bpm:.1} BPM"),
             Event::Playing(on) => (if on { "▶ start" } else { "■ stop" }).to_string(),
             Event::Track { track, info } => format!(
-                "ścieżka {}: {} ({}, warstwy {}{})",
+                "ścieżka {}: {} ({}, warstwy {}{}{})",
                 track + 1,
                 state_name(info.state),
                 source_name(info.input),
                 info.layers,
+                if info.length > 1 {
+                    format!(", długość ×{}", info.length)
+                } else {
+                    String::new()
+                },
                 if info.muted { ", wyciszona" } else { "" }
             ),
             Event::Selected(track) => format!("wybrana ścieżka {}", track + 1),
             Event::Loop { len, bars, bpm } => format!(
                 "pętla: {bars} takt(y), {:.2} s → {bpm:.1} BPM",
+                len as f64 / self.sample_rate as f64
+            ),
+            Event::LoopLoaded { len, bars, bpm } => format!(
+                "pętla z sesji: {bars} takt(y), {:.2} s, {bpm:.1} BPM",
                 len as f64 / self.sample_rate as f64
             ),
             Event::LoopReset => "wyczyszczono wszystko - następna pętla wyznaczy tempo".into(),
@@ -100,7 +109,20 @@ impl EventDescriber {
             Event::SessionBusy => "! poprzedni zapis jeszcze trwa".into(),
             // Reported with more detail by the application.
             Event::CalibrationStarted | Event::Calibration(_) => return None,
-            Event::BufferUsed | Event::Meter { .. } => return None,
+            Event::Gate { input, settings } => {
+                if settings.enabled {
+                    format!(
+                        "bramka IN{}: próg {:.0} dB",
+                        input + 1,
+                        settings.threshold_db
+                    )
+                } else {
+                    format!("bramka IN{}: wyłączona", input + 1)
+                }
+            }
+            Event::BufferUsed { .. } | Event::NeedBuffers { .. } | Event::Meter { .. } => {
+                return None;
+            }
             Event::UnmappedMidi { bytes, len } => {
                 let b = &bytes[..len as usize];
                 let ch = b.first().map(|s| (s & 0x0F) + 1).unwrap_or(0);

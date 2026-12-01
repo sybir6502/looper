@@ -10,6 +10,7 @@
 
 pub mod calibration;
 pub mod drums;
+pub mod gate;
 pub mod kit;
 pub mod looper;
 pub mod midi;
@@ -18,6 +19,7 @@ pub mod transport;
 
 use calibration::{CalibrationResult, Calibrator};
 use drums::DrumMachine;
+use gate::{Gate, GateSettings};
 use kit::Kit;
 use looper::{
     ExportJob, INPUTS, Looper, LooperConfig, PAD_SOURCE, POOL_TARGET, Request, SOURCES,
@@ -121,6 +123,12 @@ pub enum Command {
     RecordPad(Option<(usize, u8)>),
     /// A fresh buffer for the pad recorder (sent by [`Controller`] automatically).
     ProvidePadBuffer(Box<[f32]>),
+    SetGate {
+        input: usize,
+        settings: GateSettings,
+    },
+    /// Reinterpret the base loop as this many bars (changes tempo, not audio).
+    SetLoopBars(u32),
 }
 
 /// Notifications from the engine. `clock` is the engine's running sample counter,
@@ -156,14 +164,34 @@ pub enum Event {
         bars: u32,
         bpm: f32,
     },
+    /// A loop installed from a saved session.
+    LoopLoaded {
+        len: u64,
+        bars: u32,
+        bpm: f32,
+    },
     /// All tracks cleared; the next recording defines a new loop.
     LoopReset,
     /// The looper took a buffer from its pool (the controller sends a replacement).
-    BufferUsed,
+    BufferUsed {
+        len: u64,
+    },
+    /// The looper wants `count` spare buffers of `len` samples (a longer track length).
+    NeedBuffers {
+        len: u64,
+        count: usize,
+    },
+    Gate {
+        input: usize,
+        settings: GateSettings,
+    },
     /// Input peaks since the last meter event and loop position 0..1 (-1: no loop).
     Meter {
         input: [f32; INPUTS],
-        loop_phase: f32,
+        /// Samples since the loop start while playing (per-track phase = pos mod length).
+        loop_pos: Option<u64>,
+        /// Noise gates letting sound through right now.
+        gate_open: [bool; INPUTS],
     },
     Warning(&'static str),
     Metronome(bool),
@@ -231,21 +259,33 @@ impl Controller {
         }
         let ev = self.events.pop().ok()?;
         match ev {
-            Event::Loop { len, .. } => {
+            // Also sent when only the bar count changes: refill only for a new length.
+            Event::Loop { len, .. } if self.loop_len != Some(len as usize) => {
                 self.loop_len = Some(len as usize);
                 for _ in 0..POOL_TARGET {
-                    self.provide_buffer();
+                    self.provide_buffer(len as usize);
                 }
             }
-            Event::BufferUsed => self.provide_buffer(),
+            Event::LoopLoaded { len, .. } => {
+                self.loop_len = Some(len as usize);
+                for _ in 0..POOL_TARGET {
+                    self.provide_buffer(len as usize);
+                }
+            }
+            Event::BufferUsed { len } => self.provide_buffer(len as usize),
+            Event::NeedBuffers { len, count } => {
+                for _ in 0..count {
+                    self.provide_buffer(len as usize);
+                }
+            }
             Event::LoopReset => self.loop_len = None,
             _ => {}
         }
         Some(ev)
     }
 
-    fn provide_buffer(&mut self) {
-        if let Some(len) = self.loop_len {
+    fn provide_buffer(&mut self, len: usize) {
+        if len > 0 {
             let _ = self.send(Command::ProvideBuffer(vec![0.0; len].into_boxed_slice()));
         }
     }
@@ -287,6 +327,7 @@ pub struct Engine {
     drums: DrumMachine,
     looper: Looper,
     calibrator: Calibrator,
+    gates: [Gate; INPUTS],
     pad_recorder: PadRecorder,
     export: Option<Box<ExportJob>>,
     midi_map: MidiMap,
@@ -310,6 +351,7 @@ impl Engine {
             drums: DrumMachine::new(Kit::synthesized(sr), sr),
             looper: Looper::new(sr, &cfg.looper, garbage_tx),
             calibrator: Calibrator::new(sr),
+            gates: std::array::from_fn(|_| Gate::new(sr)),
             pad_recorder: PadRecorder::new(sr),
             export: None,
             midi_map: cfg.midi_map,
@@ -397,11 +439,16 @@ impl Engine {
                 let gain = self.gains[1].next();
                 self.drums.next_sample() * gain
             };
+            // Noise gates apply to what gets recorded; calibration hears the raw input.
+            let raw = x;
+            let x: [f32; INPUTS] = std::array::from_fn(|k| self.gates[k].process(raw[k]));
             let mut sources = [0.0; SOURCES];
             sources[..INPUTS].copy_from_slice(&x);
             sources[PAD_SOURCE] = drum;
             self.looper.write_input(t, sources);
-            self.looper.update(t, &mut self.transport, &mut self.events);
+            let gate_open = std::array::from_fn(|k| self.gates[k].is_open());
+            self.looper
+                .update(t, &mut self.transport, &mut self.events, gate_open);
 
             let pad = self.pad_recorder.pad();
             let looper = &self.looper;
@@ -420,7 +467,7 @@ impl Engine {
             }
 
             let calibrating = self.calibrator.running();
-            let (pulse, calibrated) = self.calibrator.tick(t, x);
+            let (pulse, calibrated) = self.calibrator.tick(t, raw);
             if let Some(result) = calibrated {
                 self.emit(Event::Calibration(result));
             }
@@ -539,6 +586,17 @@ impl Engine {
                         self.emit(Event::Warning("nie można teraz nagrywać pada"));
                     }
                 }
+            }
+            Command::SetGate { input, settings } => {
+                if let Some(gate) = self.gates.get_mut(input) {
+                    gate.set(settings);
+                    let settings = gate.settings();
+                    self.emit(Event::Gate { input, settings });
+                }
+            }
+            Command::SetLoopBars(bars) => {
+                self.looper
+                    .set_loop_bars(bars, self.clock, &mut self.transport, &mut self.events)
             }
             Command::ProvidePadBuffer(buf) => {
                 if let Some(rejected) = self.pad_recorder.provide_buffer(buf) {

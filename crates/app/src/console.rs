@@ -51,7 +51,8 @@ fn print_help(app: &App) {
     println!(
         "\nKomendy: play | stop | bpm <n> | metro on|off | pad <1-8> [vel] | help | quit\n\
          Looper:  pedal [1|2] | tap <ś> | undo <ś> | clear <ś>|all | mute <ś> | in <ś> <1|2|pad>\n\
-         \x20        sel <ś> | vol <ś> <0-100> | calibrate\n\
+         \x20        sel <ś> | vol <ś> <0-100> | len <ś> <1-8> | bars <n> | calibrate\n\
+         Bramka:  gate <1|2> on|off|<próg dB, np. -45>\n\
          Sesje:   save [nazwa] | load <nazwa> | sessions\n\
          Pady:    samples | padfile <n> <plik.wav> | padrec <n> <1|2> | padstop | padreset <n>\n\
          Pady: {}\n",
@@ -125,7 +126,32 @@ fn handle_line(app: &mut App, line: &str) -> bool {
             Some(t) => vec![Command::SelectTrack(t)],
             None => return complain(line),
         },
-        ("tap" | "undo" | "clear" | "mute" | "in" | "vol", t, arg) => {
+        ("bars", Some(n), _) => match n.parse::<u32>() {
+            Ok(n) if n >= 1 => vec![Command::SetLoopBars(n)],
+            _ => return complain(line),
+        },
+        ("gate", i, Some(arg)) => {
+            let Some(input) = input(i) else {
+                return complain(line);
+            };
+            let mut settings = app.mirror.gates[input as usize];
+            match arg {
+                "on" => settings.enabled = true,
+                "off" => settings.enabled = false,
+                db => match db.parse::<f32>() {
+                    Ok(db) => {
+                        settings.enabled = true;
+                        settings.threshold_db = db;
+                    }
+                    Err(_) => return complain(line),
+                },
+            }
+            vec![Command::SetGate {
+                input: input as usize,
+                settings,
+            }]
+        }
+        ("tap" | "undo" | "clear" | "mute" | "in" | "vol" | "len", t, arg) => {
             let Some(t) = track(t) else {
                 return complain(line);
             };
@@ -138,6 +164,10 @@ fn handle_line(app: &mut App, line: &str) -> bool {
                 ("in", i) => match input(i) {
                     Some(i) => TrackAction::SetInput(i),
                     None => return complain(line),
+                },
+                ("len", Some(n)) => match n.parse::<u32>() {
+                    Ok(n) => TrackAction::SetLength(n),
+                    Err(_) => return complain(line),
                 },
                 ("vol", Some(v)) => match v.parse::<f32>() {
                     Ok(v) => TrackAction::SetVolume(v / 100.0),

@@ -24,6 +24,10 @@ pub const SOURCES: usize = INPUTS + 1;
 /// Source index of the pads (drum machine output after its volume).
 pub const PAD_SOURCE: usize = INPUTS;
 pub const MAX_LAYERS: usize = 8;
+/// Longest track, as a multiple of the base loop.
+pub const MAX_LENGTH: u32 = 8;
+/// Spare buffers kept for each longer track length in use.
+pub const LONG_POOL_TARGET: usize = 2;
 /// How many spare buffers the control side keeps in the engine's pool.
 pub const POOL_TARGET: usize = 6;
 const POOL_CAPACITY: usize = 32;
@@ -75,6 +79,8 @@ pub struct TrackInfo {
     pub input: u8,
     /// Knob position 0..=1.
     pub volume: f32,
+    /// Length as a multiple of the base loop (1..=MAX_LENGTH).
+    pub length: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +93,8 @@ pub enum TrackAction {
     SetInput(u8),
     /// Knob position 0..=1.
     SetVolume(f32),
+    /// Length as a multiple of the base loop; only for empty tracks.
+    SetLength(u32),
 }
 
 /// A copy of loop audio for saving a session, filled by the engine in small chunks so the
@@ -132,9 +140,11 @@ pub struct SessionData {
 #[derive(Debug)]
 pub struct TrackData {
     pub input: u8,
+    /// Length as a multiple of the base loop.
+    pub length: u32,
     pub muted: bool,
     pub volume: f32,
-    /// Each exactly `loop_len` samples.
+    /// Each exactly `loop_len × length` samples.
     pub layers: Vec<Box<[f32]>>,
 }
 
@@ -166,6 +176,7 @@ struct Track {
     volume: f32,
     /// Smoothed linear gain following `volume`.
     gain: f32,
+    length: u32,
     layers: Vec<Layer>,
     /// Two slots: a new recording may start while the previous one is still finishing
     /// its latency tail.
@@ -183,6 +194,7 @@ impl Track {
             muted: false,
             volume: 1.0,
             gain: 1.0,
+            length: 1,
             layers: Vec::with_capacity(MAX_LAYERS),
             gates: [None; 2],
             rec_start: 0,
@@ -340,6 +352,7 @@ impl Looper {
             muted: t.muted,
             input: t.input as u8,
             volume: t.volume,
+            length: t.length,
         }
     }
 
@@ -376,16 +389,53 @@ impl Looper {
     }
 
     pub fn provide_buffer(&mut self, buf: Box<[f32]>) {
-        if self.loop_len == Some(buf.len() as u64) && self.pool.len() < POOL_CAPACITY {
+        let len = buf.len() as u64;
+        let fits = self.loop_len.is_some_and(|l| {
+            l > 0 && len.is_multiple_of(l) && (1..=MAX_LENGTH as u64).contains(&(len / l))
+        });
+        if fits && self.pool.len() < POOL_CAPACITY {
             self.pool.push(buf);
         } else {
             self.discard(buf);
         }
     }
 
-    /// Index into a layer for musician time `m` of a gate that started at `start`.
-    fn index(&self, m: u64, start: u64) -> usize {
-        match self.loop_len {
+    /// A pooled buffer of exactly `len` samples; reports the use so it gets replaced.
+    fn take_buffer(&mut self, len: u64, ev: &mut Producer<Event>) -> Option<Box<[f32]>> {
+        let i = self.pool.iter().position(|b| b.len() as u64 == len)?;
+        push(ev, Event::BufferUsed { len });
+        Some(self.pool.swap_remove(i))
+    }
+
+    /// Length of a track in samples, once the base loop exists.
+    fn track_len(&self, tr: usize) -> Option<u64> {
+        self.loop_len.map(|l| l * self.tracks[tr].length as u64)
+    }
+
+    /// Asks the control side for buffers for every longer track length in use.
+    fn request_long_buffers(&self, ev: &mut Producer<Event>) {
+        let Some(base) = self.loop_len else {
+            return;
+        };
+        let mut requested = [false; MAX_LENGTH as usize + 1];
+        for t in &self.tracks {
+            let m = t.length as usize;
+            if m > 1 && !requested[m] {
+                requested[m] = true;
+                push(
+                    ev,
+                    Event::NeedBuffers {
+                        len: base * m as u64,
+                        count: LONG_POOL_TARGET,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Index into a layer of track `tr` for musician time `m` of a gate started at `start`.
+    fn index(&self, tr: usize, m: u64, start: u64) -> usize {
+        match self.track_len(tr) {
             Some(len) => (m as i64 - self.loop_origin as i64).rem_euclid(len as i64) as usize,
             None => m.saturating_sub(start) as usize,
         }
@@ -433,7 +483,7 @@ impl Looper {
                 if m < gate.start {
                     continue;
                 }
-                let idx = self.index(m, gate.start);
+                let idx = self.index(tr, m, gate.start);
                 let track = &mut self.tracks[tr];
                 let input = x[track.input];
                 if let Some(slot) = track
@@ -449,7 +499,13 @@ impl Looper {
 
     /// State transitions due at output time `t`, plus periodic metering.
     #[inline]
-    pub fn update(&mut self, t: u64, transport: &mut Transport, ev: &mut Producer<Event>) {
+    pub fn update(
+        &mut self,
+        t: u64,
+        transport: &mut Transport,
+        ev: &mut Producer<Event>,
+        gate_open: [bool; INPUTS],
+    ) {
         for tr in 0..TRACKS {
             let track = &self.tracks[tr];
             match track.state {
@@ -473,18 +529,16 @@ impl Looper {
         self.meter_count += 1;
         if self.meter_count >= self.meter_period {
             self.meter_count = 0;
-            let loop_phase = match self.loop_len {
-                Some(len) if transport.playing() => {
-                    let p = (t as i64 - self.loop_origin as i64).rem_euclid(len as i64);
-                    p as f32 / len as f32
-                }
-                _ => -1.0,
+            let loop_pos = match self.loop_len {
+                Some(_) if transport.playing() => t.checked_sub(self.loop_origin),
+                _ => None,
             };
             push(
                 ev,
                 Event::Meter {
                     input: self.meter_peak,
-                    loop_phase,
+                    loop_pos,
+                    gate_open,
                 },
             );
             self.meter_peak = [0.0; INPUTS];
@@ -494,12 +548,14 @@ impl Looper {
     /// Mixed playback of all audible tracks at output time `t`.
     #[inline]
     pub fn output(&mut self, t: u64, playing: bool) -> f32 {
-        let (Some(len), true) = (self.loop_len, playing) else {
+        let (Some(base), true) = (self.loop_len, playing) else {
             return 0.0;
         };
-        let p = (t as i64 - self.loop_origin as i64).rem_euclid(len as i64) as usize;
+        let pos = t as i64 - self.loop_origin as i64;
         let mut out = 0.0;
         for track in &mut self.tracks {
+            let len = base as i64 * track.length as i64;
+            let p = pos.rem_euclid(len) as usize;
             let target = track.volume * track.volume;
             track.gain += (target - track.gain) * self.gain_coeff;
             if track.muted || !matches!(track.state, TrackState::Playing | TrackState::Overdubbing)
@@ -539,7 +595,7 @@ impl Looper {
             if now - c >= h {
                 continue;
             }
-            let idx = self.index(m, gate.start);
+            let idx = self.index(tr, m, gate.start);
             let value = self.history[input][(c % h) as usize];
             if let Some(slot) = self.tracks[tr]
                 .layers
@@ -606,21 +662,25 @@ impl Looper {
                     now
                 };
                 self.first_track = Some(tr);
+                if self.tracks[tr].length != 1 {
+                    // The first loop is the base loop: its own length defines one unit.
+                    self.tracks[tr].length = 1;
+                }
                 (start, OPEN, Layer { buf, first: true })
             }
-            Some(len) => {
+            Some(_) => {
+                let len = self.track_len(tr).unwrap_or(0);
                 if !transport.playing() {
                     push(ev, Event::Warning("transport zatrzymany - naciśnij Start"));
                     return PressEffect::Nothing;
                 }
-                let Some(buf) = self.pool.pop() else {
+                let Some(buf) = self.take_buffer(len, ev) else {
                     push(
                         ev,
                         Event::Warning("brak wolnego bufora - spróbuj za chwilę"),
                     );
                     return PressEffect::Nothing;
                 };
-                push(ev, Event::BufferUsed);
                 let start = self.quantize_start(now, transport);
                 (start, start + len, Layer { buf, first: false })
             }
@@ -706,6 +766,7 @@ impl Looper {
             },
         );
         push(ev, Event::Bpm(transport.bpm()));
+        self.request_long_buffers(ev);
         if !was_playing {
             push(ev, Event::Playing(true));
         }
@@ -754,14 +815,14 @@ impl Looper {
             push(ev, Event::Warning("osiągnięto limit warstw ścieżki"));
             return PressEffect::Nothing;
         }
-        let Some(buf) = self.pool.pop() else {
+        let len = self.track_len(tr).unwrap_or(0);
+        let Some(buf) = self.take_buffer(len, ev) else {
             push(
                 ev,
                 Event::Warning("brak wolnego bufora - spróbuj za chwilę"),
             );
             return PressEffect::Nothing;
         };
-        push(ev, Event::BufferUsed);
         let track = &mut self.tracks[tr];
         track.layers.push(Layer { buf, first: false });
         let layer = track.layers.len() - 1;
@@ -867,7 +928,51 @@ impl Looper {
                 self.tracks[tr].volume = v.clamp(0.0, 1.0);
                 self.emit_track(tr, ev);
             }
+            TrackAction::SetLength(m) => {
+                if self.tracks[tr].state != TrackState::Empty {
+                    push(
+                        ev,
+                        Event::Warning("długość zmienisz tylko na pustej ścieżce"),
+                    );
+                    return;
+                }
+                self.tracks[tr].length = m.clamp(1, MAX_LENGTH);
+                self.emit_track(tr, ev);
+                self.request_long_buffers(ev);
+            }
         }
+    }
+
+    /// Reinterprets the base loop as `bars` bars (e.g. ×2 / ÷2 when the guess was off):
+    /// only the tempo and metronome grid change, the audio stays.
+    pub fn set_loop_bars(
+        &mut self,
+        bars: u32,
+        now: u64,
+        transport: &mut Transport,
+        ev: &mut Producer<Event>,
+    ) {
+        let Some(len) = self.loop_len else {
+            push(ev, Event::Warning("najpierw nagraj pierwszą pętlę"));
+            return;
+        };
+        let beats = bars.max(1) * transport.beats_per_bar();
+        let spb = len as f64 / beats as f64;
+        let bpm = 60.0 * transport.sample_rate() / spb;
+        if !(crate::transport::MIN_BPM as f64..=crate::transport::MAX_BPM as f64).contains(&bpm) {
+            push(ev, Event::Warning("tempo poza zakresem 20-300 BPM"));
+            return;
+        }
+        transport.change_beat_len(spb, now);
+        push(
+            ev,
+            Event::Loop {
+                len,
+                bars: bars.max(1),
+                bpm: transport.bpm(),
+            },
+        );
+        push(ev, Event::Bpm(transport.bpm()));
     }
 
     pub fn select_track(&mut self, tr: usize, ev: &mut Producer<Event>) {
@@ -963,9 +1068,11 @@ impl Looper {
             track.muted = saved.muted;
             track.volume = saved.volume.clamp(0.0, 1.0);
             track.gain = track.volume * track.volume;
+            track.length = saved.length.clamp(1, MAX_LENGTH);
+            let expected = self.loop_len.map(|l| l * track.length as u64);
             let mut extra = None;
             for buf in saved.layers.drain(..) {
-                if self.loop_len == Some(buf.len() as u64) && track.layers.len() < MAX_LAYERS {
+                if expected == Some(buf.len() as u64) && track.layers.len() < MAX_LAYERS {
                     track.layers.push(Layer { buf, first: false });
                 } else {
                     extra = Some(buf);
@@ -986,18 +1093,21 @@ impl Looper {
             };
             self.emit_track(tr, ev);
         }
-        if let Some(len) = self.loop_len {
-            push(
-                ev,
-                Event::Loop {
-                    len,
-                    bars: data.bars.max(1),
-                    bpm: transport.bpm(),
-                },
-            );
-            push(ev, Event::Bpm(transport.bpm()));
-        } else {
-            push(ev, Event::LoopReset);
+        match self.loop_len {
+            None => push(ev, Event::LoopReset),
+            Some(len) => {
+                push(
+                    ev,
+                    // Distinct from `Loop`: the pool was drained, so it is always refilled.
+                    Event::LoopLoaded {
+                        len,
+                        bars: data.bars.max(1),
+                        bpm: transport.bpm(),
+                    },
+                );
+                push(ev, Event::Bpm(transport.bpm()));
+                self.request_long_buffers(ev);
+            }
         }
         push(ev, Event::Playing(false));
         let next = (0..TRACKS)

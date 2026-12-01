@@ -17,7 +17,7 @@ use eframe::egui::{
 use engine::looper::{INPUTS, SOURCES, TRACKS, TrackAction, TrackState};
 use engine::midi::{PADS, PEDAL_BUTTONS};
 use engine::padrec::PadRecState;
-use engine::{Command, Event, Param};
+use engine::{Command, Event, Param, gate};
 
 use crate::audiofile;
 use crate::control::App;
@@ -69,6 +69,11 @@ const DOWNBEAT_ON: Color32 = Color32::from_rgb(255, 90, 80);
 const METER_OK: Color32 = Color32::from_rgb(80, 200, 110);
 const METER_HOT: Color32 = Color32::from_rgb(240, 200, 60);
 const METER_CLIP: Color32 = Color32::from_rgb(240, 70, 60);
+const METER_FLOOR_DB: f32 = -80.0;
+/// Width of the right-hand control panel.
+const CONTROLS_WIDTH: f32 = 250.0;
+/// Track lengths offered on a tile, as multiples of the base loop.
+const LENGTHS: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
 fn state_color(state: TrackState) -> Color32 {
     match state {
@@ -122,6 +127,7 @@ struct Gui {
     sample_files: Vec<PathBuf>,
     sessions_open: bool,
     session_input: String,
+    session_path: String,
     session_list: Vec<String>,
     calibration_open: bool,
 }
@@ -143,6 +149,7 @@ impl Gui {
             sample_files: Vec::new(),
             sessions_open: false,
             session_input: String::new(),
+            session_path: String::new(),
             session_list: Vec::new(),
             calibration_open: false,
         };
@@ -272,6 +279,12 @@ impl Gui {
                     modifiers,
                     ..
                 } if !typing => {
+                    if modifiers.command && matches!(key, Key::S | Key::O) {
+                        if pressed {
+                            self.open_sessions();
+                        }
+                        continue;
+                    }
                     if let Some(pad) = PAD_KEYS.iter().position(|&k| k == key) {
                         if pressed {
                             let velocity = if modifiers.shift { 127 } else { KEY_VELOCITY };
@@ -395,14 +408,21 @@ impl Gui {
                     ))
                     .size(15.0),
                 );
-            }
-
-            let session = self.app.session_name.as_deref().unwrap_or("bez nazwy");
-            if ui
-                .button(RichText::new(format!("Sesja: {session}")).size(15.0))
-                .clicked()
-            {
-                self.open_sessions();
+                // Correct a wrong bar-count guess: the audio stays, tempo changes.
+                if ui
+                    .add_enabled(bars > 1, egui::Button::new("÷2"))
+                    .on_hover_text("pętla ma o połowę mniej taktów (tempo ÷2)")
+                    .clicked()
+                {
+                    self.send(Command::SetLoopBars(bars / 2));
+                }
+                if ui
+                    .button("×2")
+                    .on_hover_text("pętla ma dwa razy więcej taktów (tempo ×2)")
+                    .clicked()
+                {
+                    self.send(Command::SetLoopBars(bars * 2));
+                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -449,15 +469,18 @@ impl Gui {
     fn controls(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.heading("Wejścia");
-        for (i, level) in self.app.mirror.meters.iter().enumerate() {
+        for i in 0..INPUTS {
+            let level = self.app.mirror.meters[i];
+            let gate = self.app.mirror.gates[i];
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 4.0, Color32::from_gray(35));
-            // Level in dB from -60 to 0.
+            // Level in dB from METER_FLOOR_DB to 0.
+            let to_x = |db: f32| ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0);
             let db = 20.0 * level.max(1e-6).log10();
-            let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-            let color = if *level >= 0.98 {
+            let fill = to_x(db);
+            let color = if level >= 0.98 {
                 METER_CLIP
             } else if db > -6.0 {
                 METER_HOT
@@ -467,19 +490,53 @@ impl Gui {
             let mut bar = rect;
             bar.set_width(rect.width() * fill);
             painter.rect_filled(bar, 4.0, color);
+            if gate.enabled {
+                // Gate threshold marker; greyed out bar text while the gate is closed.
+                let x = rect.left() + rect.width() * to_x(gate.threshold_db);
+                painter.line_segment(
+                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                    Stroke::new(2.0, Color32::WHITE),
+                );
+            }
+            let open = self.app.mirror.gate_open[i];
             painter.text(
                 rect.left_center() + Vec2::new(6.0, 0.0),
                 Align2::LEFT_CENTER,
-                format!("IN{}", i + 1),
+                format!("IN{}{}", i + 1, if open { "" } else { " (bramka)" }),
                 FontId::monospace(12.0),
-                Color32::WHITE,
+                if open {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(140)
+                },
             );
+            ui.horizontal(|ui| {
+                let mut settings = gate;
+                let mut changed = ui.checkbox(&mut settings.enabled, "bramka").changed();
+                // Fixed width: a width derived from the panel would make the panel grow.
+                ui.spacing_mut().slider_width = CONTROLS_WIDTH - 150.0;
+                changed |= ui
+                    .add_enabled(
+                        settings.enabled,
+                        egui::Slider::new(
+                            &mut settings.threshold_db,
+                            gate::MIN_THRESHOLD_DB..=gate::MAX_THRESHOLD_DB,
+                        )
+                        .suffix(" dB")
+                        .fixed_decimals(0),
+                    )
+                    .changed();
+                if changed {
+                    self.app.mirror.gates[i] = settings;
+                    self.send(Command::SetGate { input: i, settings });
+                }
+            });
             ui.add_space(4.0);
         }
 
         ui.add_space(8.0);
         ui.heading("Głośność");
-        ui.spacing_mut().slider_width = ui.available_width();
+        ui.spacing_mut().slider_width = CONTROLS_WIDTH - 30.0;
         for (i, label) in PARAM_LABELS.iter().enumerate() {
             ui.label(*label);
             let mut v = self.app.mirror.params[i];
@@ -531,6 +588,25 @@ impl Gui {
                 self.pad_editor = None;
             }
         }
+        let session = self.app.session_name.as_deref().unwrap_or("bez nazwy");
+        ui.label(format!("Sesja: {session}"));
+        ui.horizontal(|ui| {
+            let half = [(full[0] - ui.spacing().item_spacing.x) / 2.0, full[1]];
+            if ui
+                .add_sized(half, egui::Button::new("Zapisz sesję…"))
+                .on_hover_text("Ctrl+S")
+                .clicked()
+            {
+                self.open_sessions();
+            }
+            if ui
+                .add_sized(half, egui::Button::new("Otwórz sesję…"))
+                .on_hover_text("Ctrl+O")
+                .clicked()
+            {
+                self.open_sessions();
+            }
+        });
         if ui
             .add_sized(full, egui::Button::new("Kalibracja opóźnienia…"))
             .clicked()
@@ -601,11 +677,27 @@ impl Gui {
             Color32::WHITE,
         );
 
-        // Input selector in the top-right corner.
+        // Input selector in the top-right corner, track length left of it.
         let in_rect = Rect::from_min_size(
             inner.right_top() - Vec2::new(46.0, 0.0),
             Vec2::new(46.0, 22.0),
         );
+        let len_rect = in_rect.translate(Vec2::new(-52.0, 0.0));
+        let len_label = match self.app.mirror.loop_info {
+            Some((_, bars)) => format!("{}t", bars * info.length),
+            None => format!("×{}", info.length),
+        };
+        let len_button = egui::Button::new(RichText::new(len_label).monospace());
+        let response = ui
+            .put(len_rect, |ui: &mut egui::Ui| {
+                ui.add_enabled(info.state == TrackState::Empty, len_button)
+            })
+            .on_hover_text("długość ścieżki w taktach (wielokrotność pętli bazowej)");
+        if response.clicked() {
+            let i = LENGTHS.iter().position(|&l| l == info.length).unwrap_or(0);
+            let next = LENGTHS[(i + 1) % LENGTHS.len()];
+            self.track_action(tr, TrackAction::SetLength(next));
+        }
         // Recording source: IN1 → IN2 → PAD (the pads/drums played live).
         let in_label = source_name(info.input);
         if ui
@@ -662,9 +754,9 @@ impl Gui {
 
         painter.rect_filled(phase_row, 2.0, Color32::from_black_alpha(90));
         let playing = matches!(info.state, TrackState::Playing | TrackState::Overdubbing);
-        if playing && self.app.mirror.loop_phase >= 0.0 {
+        if let (true, Some(phase)) = (playing, self.app.mirror.track_phase(tr)) {
             let mut done = phase_row;
-            done.set_width(phase_row.width() * self.app.mirror.loop_phase);
+            done.set_width(phase_row.width() * phase);
             painter.rect_filled(done, 2.0, Color32::from_white_alpha(170));
         }
 
@@ -797,7 +889,7 @@ impl Gui {
 
     fn sessions_window(&mut self, ctx: &egui::Context) {
         let mut open = self.sessions_open;
-        egui::Window::new("Sesje")
+        egui::Window::new("Sesje: zapis i otwieranie")
             .open(&mut open)
             .collapsible(false)
             .default_width(380.0)
@@ -828,7 +920,7 @@ impl Gui {
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.strong("Zapisane sesje");
+                    ui.strong("Otwórz zapisaną sesję");
                     if ui.small_button("Odśwież").clicked() {
                         self.session_list = self.app.sessions.list();
                     }
@@ -853,6 +945,31 @@ impl Gui {
                             self.app.load_session(&name);
                         }
                     });
+                ui.add_space(4.0);
+                ui.label("…albo z innego katalogu (pełna ścieżka do katalogu sesji):");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.session_path)
+                            .hint_text("/media/pendrive/moja-sesja")
+                            .desired_width(250.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.session_path.trim().is_empty() && !self.app.sessions.busy(),
+                            egui::Button::new("Otwórz"),
+                        )
+                        .clicked()
+                    {
+                        let path = self.session_path.trim().to_string();
+                        // A path is recognised by its slash; make a relative one explicit.
+                        let path = if path.contains('/') {
+                            path
+                        } else {
+                            format!("./{path}")
+                        };
+                        self.app.load_session(&path);
+                    }
+                });
             });
         self.sessions_open = open;
         // Refresh the list after a save finished.
@@ -1030,8 +1147,13 @@ impl eframe::App for Gui {
             .default_size(120.0)
             .show(ui, |ui| self.log_view(ui));
         egui::Panel::right("controls")
-            .default_size(240.0)
-            .show(ui, |ui| self.controls(ui));
+            .resizable(false)
+            .exact_size(CONTROLS_WIDTH)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| self.controls(ui));
+            });
         egui::CentralPanel::default().show(ui, |ui| {
             let area = ui.available_rect_before_wrap();
             let split = area.top() + area.height() * 0.52;

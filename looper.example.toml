@@ -36,3 +36,9 @@ min_loop_ms = 300.0
 [paths]
 # sessions = "~/Muzyka/looper/sesje"   # domyślnie ~/.local/share/looper/sessions
 # samples = "~/Muzyka/sample"          # pliki WAV do padów; domyślnie ~/.local/share/looper/samples
+
+[gate]
+# Bramka szumów na wejściach [IN1, IN2]: poniżej progu wejście jest wyciszane
+# (nie nagrywa szumu otoczenia). Próg -80..-10 dB; zmienisz go też w GUI.
+enabled = [false, true]
+threshold_db = [-45.0, -45.0]
