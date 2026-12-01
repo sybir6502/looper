@@ -15,7 +15,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use engine::looper::{INPUTS, SOURCES, TRACKS, TrackAction, TrackState};
-use engine::midi::{PADS, PEDAL_BUTTONS};
+use engine::midi::{KnobTarget, PADS, PEDAL_BUTTONS};
 use engine::padrec::PadRecState;
 use engine::{Command, Event, Param, gate};
 
@@ -50,12 +50,7 @@ const KEY_VELOCITY: u8 = 100;
 const LOG_LINES: usize = 300;
 const PAD_FLASH: Duration = Duration::from_millis(200);
 const BEAT_FLASH: Duration = Duration::from_millis(150);
-const PARAM_LABELS: [&str; 4] = [
-    "Master (K1)",
-    "Perkusja (K2)",
-    "Metronom (K3)",
-    "Pętle (K4)",
-];
+const PARAM_LABELS: [&str; 4] = ["Master", "Perkusja", "Metronom", "Pętle"];
 
 const PAD_IDLE: Color32 = Color32::from_rgb(48, 52, 60);
 const PAD_CUSTOM: Color32 = Color32::from_rgb(44, 56, 74);
@@ -538,7 +533,8 @@ impl Gui {
         ui.heading("Głośność");
         ui.spacing_mut().slider_width = CONTROLS_WIDTH - 30.0;
         for (i, label) in PARAM_LABELS.iter().enumerate() {
-            ui.label(*label);
+            let knob = self.app.knob_label(KnobTarget::Param(Param::ALL[i]));
+            ui.label(format!("{label}{knob}"));
             let mut v = self.app.mirror.params[i];
             let slider = egui::Slider::new(&mut v, 0.0..=1.0).show_value(false);
             if ui.add_sized([ui.available_width(), 22.0], slider).changed() {
@@ -760,15 +756,33 @@ impl Gui {
             painter.rect_filled(done, 2.0, Color32::from_white_alpha(170));
         }
 
+        // Knob that controls this track's volume, shown left of the slider.
+        let knob = self
+            .app
+            .knobs
+            .iter()
+            .position(|&k| k == KnobTarget::TrackVolume(tr));
+        let mut slider_row = volume_row;
+        if let Some(k) = knob {
+            painter.text(
+                volume_row.left_center(),
+                Align2::LEFT_CENTER,
+                format!("K{}", k + 1),
+                FontId::monospace(12.0),
+                Color32::from_gray(200),
+            );
+            slider_row.min.x += 24.0;
+        }
         let mut volume = info.volume;
         let slider = egui::Slider::new(&mut volume, 0.0..=1.0)
             .show_value(false)
             .text("");
         if ui
-            .put(volume_row, |ui: &mut egui::Ui| {
-                ui.spacing_mut().slider_width = volume_row.width();
+            .put(slider_row, |ui: &mut egui::Ui| {
+                ui.spacing_mut().slider_width = slider_row.width();
                 ui.add(slider)
             })
+            .on_hover_text("głośność ścieżki")
             .changed()
         {
             self.app.mirror.tracks[tr].volume = volume;

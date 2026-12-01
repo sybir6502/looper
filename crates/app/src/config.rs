@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use engine::looper::{INPUTS, LooperConfig};
-use engine::midi::{KNOBS, MidiMap, PADS, PEDAL_BUTTONS};
+use engine::midi::{KNOBS, KnobTarget, MidiMap, PADS, PEDAL_BUTTONS};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Default)]
@@ -162,6 +162,9 @@ pub struct MidiConfig {
     pub drum_channel: u8,
     pub pad_notes: [u8; PADS],
     pub knob_ccs: [u8; KNOBS],
+    /// What knobs K1..K8 control: "track1".."track8", "master", "drums", "metronome",
+    /// "loops" or "none".
+    pub knobs: [String; KNOBS],
     /// LPD8 program 2: pads select tracks, knobs set track volumes.
     pub track_channel: u8,
     pub pedal_channel: u8,
@@ -175,6 +178,7 @@ impl Default for MidiConfig {
             drum_channel: m.drum_channel + 1,
             pad_notes: m.pad_notes,
             knob_ccs: m.knob_ccs,
+            knobs: std::array::from_fn(|k| format!("track{}", k + 1)),
             track_channel: m.track_channel + 1,
             pedal_channel: m.pedal_channel + 1,
             pedal_notes: m.pedal_notes,
@@ -193,14 +197,23 @@ impl MidiConfig {
                 bail!("midi.{name} must be 1..=16, got {ch}");
             }
         }
+        let mut knobs = [KnobTarget::None; KNOBS];
+        for (k, name) in self.knobs.iter().enumerate() {
+            knobs[k] = KnobTarget::parse(name).with_context(|| {
+                format!(
+                    "midi.knobs[{k}] = {name:?}: dozwolone track1..track8, master, drums, \
+                     metronome, loops, none"
+                )
+            })?;
+        }
         Ok(MidiMap {
             drum_channel: self.drum_channel - 1,
+            knobs,
             pad_notes: self.pad_notes,
             knob_ccs: self.knob_ccs,
             track_channel: self.track_channel - 1,
             pedal_channel: self.pedal_channel - 1,
             pedal_notes: self.pedal_notes,
-            ..MidiMap::default()
         })
     }
 }
@@ -238,6 +251,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knobs_default_to_track_volumes_and_can_be_changed() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            c.midi.to_map().unwrap().knobs[7],
+            KnobTarget::TrackVolume(7)
+        );
+        let c: Config = toml::from_str(
+            "[midi]\nknobs = [\"master\", \"drums\", \"track1\", \"track2\", \"none\", \"none\", \"none\", \"loops\"]\n",
+        )
+        .unwrap();
+        let m = c.midi.to_map().unwrap();
+        assert_eq!(m.knobs[0], KnobTarget::Param(engine::Param::MasterVolume));
+        assert_eq!(m.knobs[3], KnobTarget::TrackVolume(1));
+        let bad: Config =
+            toml::from_str("[midi]\nknobs = [\"x\", \"\", \"\", \"\", \"\", \"\", \"\", \"\"]\n")
+                .unwrap();
+        assert!(bad.midi.to_map().is_err());
+    }
 
     #[test]
     fn partial_file_keeps_defaults() {

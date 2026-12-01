@@ -23,7 +23,10 @@ midi_inputs = []     # np. ["LPD8", "Pedal"]
 # faktycznie wysyła Twój egzemplarz - nieznane komunikaty program wypisuje na konsoli.
 drum_channel = 1
 pad_notes = [36, 37, 38, 39, 40, 41, 42, 43]
-knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # K1 master, K2 perkusja, K3 metronom, K4 pętle
+knob_ccs  = [70, 71, 72, 73, 74, 75, 76, 77]  # numery CC gałek K1..K8
+# Co robi każda gałka: "track1".."track8" (głośność ścieżki), "master", "drums",
+# "metronome", "loops" (suma pętli) albo "none". Domyślnie K1..K8 = ścieżki 1..8.
+knobs = ["track1", "track2", "track3", "track4", "track5", "track6", "track7", "track8"]
 track_channel = 2   # program 2 LPD8: te same nuty i CC; pady = wybór ścieżki, gałki = głośności ścieżek
 
 # Pedał: Note On (vel 127) przy wciśnięciu, Note Off przy puszczeniu.

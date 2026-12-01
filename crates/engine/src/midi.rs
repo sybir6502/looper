@@ -70,6 +70,37 @@ pub enum Action {
     Unmapped,
 }
 
+/// What a knob on the drum layer controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnobTarget {
+    None,
+    Param(Param),
+    /// Volume of a looper track (0-based).
+    TrackVolume(usize),
+}
+
+impl KnobTarget {
+    /// Parses a config name: "master", "drums", "metronome", "loops", "track1".."track8"
+    /// or "none".
+    pub fn parse(name: &str) -> Option<KnobTarget> {
+        let name = name.trim().to_lowercase();
+        Some(match name.as_str() {
+            "none" | "" => KnobTarget::None,
+            "master" => KnobTarget::Param(Param::MasterVolume),
+            "drums" => KnobTarget::Param(Param::DrumVolume),
+            "metronome" => KnobTarget::Param(Param::MetronomeVolume),
+            "loops" => KnobTarget::Param(Param::LoopVolume),
+            _ => {
+                let n: usize = name.strip_prefix("track")?.parse().ok()?;
+                if !(1..=crate::looper::TRACKS).contains(&n) {
+                    return None;
+                }
+                KnobTarget::TrackVolume(n - 1)
+            }
+        })
+    }
+}
+
 /// Mapping of controller messages to actions. Immutable while the engine runs;
 /// replaced as a whole when it changes.
 #[derive(Clone, Debug)]
@@ -78,7 +109,8 @@ pub struct MidiMap {
     pub drum_channel: u8,
     pub pad_notes: [u8; PADS],
     pub knob_ccs: [u8; KNOBS],
-    pub knob_params: [Option<Param>; KNOBS],
+    /// What each knob controls on the drum layer.
+    pub knobs: [KnobTarget; KNOBS],
     /// Channel of the track layer (LPD8 program 2); same pad notes and knob CCs.
     pub track_channel: u8,
     pub pedal_channel: u8,
@@ -89,16 +121,13 @@ impl Default for MidiMap {
     /// Defaults for AKAI LPD8 MK2 program 1 (channel 1, pads 36..=43, knobs CC 70..=77)
     /// and the home-made pedal (channel 16, notes 60 and 62).
     fn default() -> Self {
-        let mut knob_params = [None; KNOBS];
-        knob_params[0] = Some(Param::MasterVolume);
-        knob_params[1] = Some(Param::DrumVolume);
-        knob_params[2] = Some(Param::MetronomeVolume);
-        knob_params[3] = Some(Param::LoopVolume);
+        // Knobs K1..K8 set the volumes of looper tracks 1..8.
+        let knobs = std::array::from_fn(KnobTarget::TrackVolume);
         MidiMap {
             drum_channel: 0,
             pad_notes: [36, 37, 38, 39, 40, 41, 42, 43],
             knob_ccs: [70, 71, 72, 73, 74, 75, 76, 77],
-            knob_params,
+            knobs,
             track_channel: 1,
             pedal_channel: 15,
             pedal_notes: [60, 62],
@@ -157,8 +186,14 @@ impl MidiMap {
                 .knob_ccs
                 .iter()
                 .position(|&c| c == controller)
-                .and_then(|k| self.knob_params[k])
-                .map_or(Action::Unmapped, |p| Action::Param(p, value as f32 / 127.0)),
+                .map_or(Action::Unmapped, |k| {
+                    let v = value as f32 / 127.0;
+                    match self.knobs[k] {
+                        KnobTarget::None => Action::Ignored,
+                        KnobTarget::Param(p) => Action::Param(p, v),
+                        KnobTarget::TrackVolume(t) => Action::TrackVolume(t, v),
+                    }
+                }),
             MidiMessage::ControlChange {
                 channel,
                 controller,
@@ -228,7 +263,25 @@ mod tests {
         );
         assert_eq!(
             m.map(MidiMessage::parse(&[0xB0, 71, 127])),
-            Action::Param(Param::DrumVolume, 1.0)
+            Action::TrackVolume(1, 1.0)
         );
+    }
+
+    #[test]
+    fn knob_targets_are_configurable() {
+        let mut m = MidiMap::default();
+        m.knobs[0] = KnobTarget::parse("Master").unwrap();
+        m.knobs[1] = KnobTarget::parse("none").unwrap();
+        assert_eq!(
+            m.map(MidiMessage::parse(&[0xB0, 70, 0])),
+            Action::Param(Param::MasterVolume, 0.0)
+        );
+        assert_eq!(m.map(MidiMessage::parse(&[0xB0, 71, 64])), Action::Ignored);
+        assert_eq!(
+            KnobTarget::parse("track8"),
+            Some(KnobTarget::TrackVolume(7))
+        );
+        assert_eq!(KnobTarget::parse("track9"), None);
+        assert_eq!(KnobTarget::parse("volume"), None);
     }
 }

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use engine::calibration::CalibrationResult;
+use engine::midi::{KNOBS, KnobTarget};
 use engine::{Command, Controller, Event};
 
 use crate::audio::AudioInfo;
@@ -24,6 +25,8 @@ pub struct App {
     /// Name of the session last saved or loaded.
     pub session_name: Option<String>,
     pub samples_dir: PathBuf,
+    /// What the controller knobs K1..K8 control (for labels in the GUI).
+    pub knobs: [KnobTarget; KNOBS],
     describer: EventDescriber,
     verbose: bool,
     log: Vec<String>,
@@ -53,6 +56,10 @@ impl App {
             sessions: Sessions::new(sessions_dir, audio.sample_rate),
             session_name: None,
             samples_dir,
+            knobs: cfg
+                .midi
+                .to_map()
+                .map_or([KnobTarget::None; KNOBS], |m| m.knobs),
             verbose,
             log,
             last_xruns: 0,
@@ -60,6 +67,14 @@ impl App {
             ctl,
             audio,
         }
+    }
+
+    /// " (K3)" if a controller knob controls `target`, else "".
+    pub fn knob_label(&self, target: KnobTarget) -> String {
+        self.knobs
+            .iter()
+            .position(|&k| k == target)
+            .map_or_else(String::new, |k| format!(" (K{})", k + 1))
     }
 
     pub fn send(&mut self, cmd: Command) {

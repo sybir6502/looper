@@ -7,11 +7,12 @@ Cztery programy kontrolera = cztery warstwy, rozróżniane po **kanale MIDI**
 
 | Program | Kanał | Pady | Gałki |
 |---|---|---|---|
-| 1 Perkusja | 1 | 8 brzmień zestawu | K1 master, K2 perkusja, K3 metronom, K4 pętle, reszta wolna |
+| 1 Perkusja | 1 (`drum_channel`) | 8 brzmień zestawu | K1–K8 = głośności ścieżek 1–8 (zmienisz w `midi.knobs`) |
 | 2 Ścieżki | 2 | wybór ścieżek 1-8 | głośności ścieżek 1-8 |
 | 3 Sample | 3 | one-shoty i frazy | głośności, filtry |
 | 4 Efekty | 4 | włącz/wyłącz efekty | parametry efektów |
 
+Gałki programu 1 można przypisać inaczej w `looper.toml` (`[midi] knobs`, np. `"master"`).
 Zaimplementowane są programy 1 i 2 (program 2 używa tych samych nut i CC co program 1,
 tylko na kanale 2 - ustaw tak w edytorze Akai). Domyślne nuty padów 36-43 i CC gałek 70-77 trzeba
 potwierdzić na sprzęcie - program wypisuje każdy nieprzypisany komunikat
